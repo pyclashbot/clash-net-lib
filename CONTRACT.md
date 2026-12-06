@@ -1,10 +1,12 @@
 # Clash Net Protocol (CNP) — v0.1
 
-Status: **draft for the first shape-only release.** `0.2.0` defines the envelope, state,
-action, capability handshake, adapter Protocols, and conformance fixtures. It does not
-define a transport, auth, or any model.
+Status: **draft for the shape and reference-client releases.** `0.3.0` adds typed
+decoding at the client boundary (`clashnet.decode`) and changes the Python return types
+of `clashnet.client`; the wire format is unchanged. `0.2.0` defined the envelope, state,
+action, capability handshake, adapter Protocols, conformance fixtures, and the optional
+reference client.
 
-This document is normative for `clash-net-lib` `0.2.x` and state schema `1.2`.
+This document is normative for `clash-net-lib` `0.3.x` and state schema `1.2`.
 
 ## 1. Scope
 
@@ -36,7 +38,7 @@ reference binding (`clashnet.client`); the core stays transport-free.
 
 - `v` is the protocol version (`"0.1"`).
 - `schema_version` is the state schema version (`"1.2"`).
-- `CONTRACT_VERSION` (`0.2.0`) is the package/spec version.
+- `CONTRACT_VERSION` (`0.3.0`) is the package/spec version.
 - Additive fields and enum values may appear in a minor release. Clients MUST ignore
   unknown fields and unknown enum values they do not understand.
 - Removals, renames, and semantic changes bump the major.
@@ -136,6 +138,38 @@ authoritative for deployability; clients SHOULD still re-check before clicking.
 - `send_frame()` is non-blocking; `poll()` / `drain()` receive; `request()` / `infer()` /
   `decide()` are blocking conveniences.
 - The core package never imports `websockets`; it is only in the `[client]` extra.
+
+### 4.4 Typed decoding (`0.3.0`)
+
+`clashnet.decode` is the wire boundary. It accepts the untrusted result of `json.loads`
+(a Python `object`) and returns validated, normalized values. Narrowing is `isinstance`
+only: no `Any` and no unvalidated `cast` leaves the boundary.
+
+- `decode_server_message(raw, strict=False)` dispatches on `type` and returns a
+  `DecodedPlayMessage`, `DecodedErrorMessage`, `DecodedStateMessage`, `DecodedHelloAck`,
+  or `None`.
+- Unknown message types return `None` even when `strict=True`; clients MUST ignore types
+  they do not know. Unknown fields and unknown `v` values are tolerated.
+- A malformed known message returns `None` unless `strict=True`, which raises
+  `DecodeError(path, message)` with a dotted path such as `"play.seq"` or
+  `"hello_ack.capabilities"`.
+- `play: null` is a valid message with `play: None` (§4.2). A `play` that is present but
+  not an object, or that has an unknown `type`, drops the message.
+- Numbers exclude booleans and non-finite values (`NaN`, `±inf`). `xy_px`/`xy_norm`
+  normalize to `tuple[float, float]`. `playable` normalizes to a bool mask or a list of
+  unique slot indices in `0..3`. An optional field that fails normalization is omitted,
+  not fatal.
+- `hello_ack.capabilities` is validated; `vision`, `play`, `actions`, and
+  `state_schema` are required, while `frame`, `max_hz`, `models`, and `retention` are
+  preserved when valid. The decoded `state` payload stays `Mapping[str, object]`; use
+  `clashnet.validate.validate_state` for state-schema checks.
+- `clashnet.client` decodes every inbound message before queueing it. `poll()`,
+  `drain()`, and `request()` return decoded messages; `infer()` returns a
+  `DecodedStateMessage`, `decide()` a `DecodedPlayMessage`, and `connect()` validated
+  `Capabilities`. Undecodable messages never reach a queue; they are counted by
+  `Client.dropped`.
+
+This changes Python return types only. The wire format is unchanged.
 
 ## 5. Consent and retention
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clash-net-lib"
-version = "0.2.0"
+version = "0.3.0"
 description = "The public shape contract for the Clash Net Protocol (CNP)"
 readme = "README.md"
 license = { text = "MIT" }

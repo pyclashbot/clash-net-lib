@@ -1,0 +1,250 @@
+[
+  {
+    "name": "non-object-array",
+    "wire": "[1, 2, 3]",
+    "expect": "drop",
+    "strict_path": "message"
+  },
+  {
+    "name": "non-object-string",
+    "wire": "\"hello\"",
+    "expect": "drop",
+    "strict_path": "message"
+  },
+  {
+    "name": "non-object-number",
+    "wire": "42",
+    "expect": "drop",
+    "strict_path": "message"
+  },
+  {
+    "name": "non-object-null",
+    "wire": "null",
+    "expect": "drop",
+    "strict_path": "message"
+  },
+  {
+    "name": "unknown-type",
+    "wire": "{\"type\": \"mystery\", \"seq\": 1, \"extra\": true}",
+    "expect": "drop"
+  },
+  {
+    "name": "missing-type",
+    "wire": "{\"seq\": 1}",
+    "expect": "drop"
+  },
+  {
+    "name": "type-not-string",
+    "wire": "{\"type\": 7, \"seq\": 1}",
+    "expect": "drop"
+  },
+  {
+    "name": "play-null",
+    "wire": "{\"v\": \"0.1\", \"type\": \"play\", \"seq\": 3, \"play\": null}",
+    "expect": "play"
+  },
+  {
+    "name": "play-missing",
+    "wire": "{\"type\": \"play\", \"seq\": 3}",
+    "expect": "drop",
+    "strict_path": "play.play"
+  },
+  {
+    "name": "play-not-object",
+    "wire": "{\"type\": \"play\", \"seq\": 3, \"play\": \"deploy\"}",
+    "expect": "drop",
+    "strict_path": "play.play"
+  },
+  {
+    "name": "play-unknown-kind",
+    "wire": "{\"type\": \"play\", \"seq\": 3, \"play\": {\"type\": \"dance\"}}",
+    "expect": "drop",
+    "strict_path": "play.play.type"
+  },
+  {
+    "name": "play-seq-bool",
+    "wire": "{\"type\": \"play\", \"seq\": true, \"play\": null}",
+    "expect": "drop",
+    "strict_path": "play.seq"
+  },
+  {
+    "name": "play-seq-float",
+    "wire": "{\"type\": \"play\", \"seq\": 1.5, \"play\": null}",
+    "expect": "drop",
+    "strict_path": "play.seq"
+  },
+  {
+    "name": "play-seq-string",
+    "wire": "{\"type\": \"play\", \"seq\": \"1\", \"play\": null}",
+    "expect": "drop",
+    "strict_path": "play.seq"
+  },
+  {
+    "name": "play-nan-coord",
+    "wire": "{\"type\": \"play\", \"seq\": 1, \"play\": {\"type\": \"deploy\", \"xy_norm\": [NaN, 0.5]}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-infinity-game-s",
+    "wire": "{\"type\": \"play\", \"seq\": 2, \"play\": {\"type\": \"none\", \"game_s\": 1e999}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-negative-infinity-coord",
+    "wire": "{\"type\": \"play\", \"seq\": 3, \"play\": {\"type\": \"deploy\", \"xy_px\": [-Infinity, 4]}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-coord-wrong-length",
+    "wire": "{\"type\": \"play\", \"seq\": 4, \"play\": {\"type\": \"deploy\", \"xy_px\": [1]}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-coord-strings",
+    "wire": "{\"type\": \"play\", \"seq\": 5, \"play\": {\"type\": \"deploy\", \"xy_px\": [\"1\", \"2\"]}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-coord-nested",
+    "wire": "{\"type\": \"play\", \"seq\": 6, \"play\": {\"type\": \"deploy\", \"xy_norm\": [[1, 2], [3, 4]]}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-coord-bool",
+    "wire": "{\"type\": \"play\", \"seq\": 7, \"play\": {\"type\": \"deploy\", \"xy_norm\": [true, 0.5]}}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-bool-mask",
+    "wire": "{\"type\": \"play\", \"seq\": 8, \"play\": {\"type\": \"none\"}, \"playable\": [true, false, true, false]}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-index-list",
+    "wire": "{\"type\": \"play\", \"seq\": 9, \"play\": {\"type\": \"none\"}, \"playable\": [0, 2, 3]}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-out-of-range",
+    "wire": "{\"type\": \"play\", \"seq\": 10, \"play\": {\"type\": \"none\"}, \"playable\": [0, 4]}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-duplicates",
+    "wire": "{\"type\": \"play\", \"seq\": 11, \"play\": {\"type\": \"none\"}, \"playable\": [1, 1]}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-mixed",
+    "wire": "{\"type\": \"play\", \"seq\": 12, \"play\": {\"type\": \"none\"}, \"playable\": [true, 1]}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-empty",
+    "wire": "{\"type\": \"play\", \"seq\": 13, \"play\": {\"type\": \"none\"}, \"playable\": []}",
+    "expect": "play"
+  },
+  {
+    "name": "playable-not-a-list",
+    "wire": "{\"type\": \"play\", \"seq\": 14, \"play\": {\"type\": \"none\"}, \"playable\": \"01\"}",
+    "expect": "play"
+  },
+  {
+    "name": "play-model-partial",
+    "wire": "{\"type\": \"play\", \"seq\": 15, \"play\": {\"type\": \"deploy\", \"model\": {\"id\": \"policy\", \"version\": 7}}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-model-not-object",
+    "wire": "{\"type\": \"play\", \"seq\": 16, \"play\": {\"type\": \"deploy\", \"model\": \"policy\"}}",
+    "expect": "play"
+  },
+  {
+    "name": "play-unknown-fields",
+    "wire": "{\"v\": \"9.9\", \"type\": \"play\", \"seq\": 17, \"play\": {\"type\": \"ability\", \"cell\": 87, \"confidence\": 0.4, \"extra\": [1]}, \"timings\": {\"server_ms\": 1}, \"unknown\": {\"nested\": true}}",
+    "expect": "play"
+  },
+  {
+    "name": "error-no-seq",
+    "wire": "{\"type\": \"error\", \"error\": {\"code\": \"bad_image\", \"message\": \"nope\"}}",
+    "expect": "error"
+  },
+  {
+    "name": "error-bad-seq",
+    "wire": "{\"type\": \"error\", \"seq\": true, \"error\": {\"code\": \"bad_image\"}}",
+    "expect": "error"
+  },
+  {
+    "name": "error-not-object",
+    "wire": "{\"type\": \"error\", \"seq\": 1, \"error\": \"bad\"}",
+    "expect": "drop",
+    "strict_path": "error.error"
+  },
+  {
+    "name": "error-missing",
+    "wire": "{\"type\": \"error\", \"seq\": 1}",
+    "expect": "drop",
+    "strict_path": "error.error"
+  },
+  {
+    "name": "hello-ack-minimal",
+    "wire": "{\"type\": \"hello_ack\", \"capabilities\": {\"vision\": true, \"play\": true, \"actions\": [], \"state_schema\": \"1.2\"}}",
+    "expect": "hello_ack"
+  },
+  {
+    "name": "hello-ack-optional",
+    "wire": "{\"type\": \"hello_ack\", \"capabilities\": {\"vision\": true, \"play\": true, \"actions\": [\"deploy\", \"none\", \"ability\"], \"state_schema\": \"1.2\", \"frame\": {\"formats\": [\"jpeg\", \"png\"], \"max_bytes\": 32768}, \"max_hz\": 3, \"models\": [{\"id\": \"policy\", \"version\": \"2026-07\", \"featurizer\": \"f1\", \"extra\": 1}], \"retention\": {\"requires_consent\": true}, \"unknown\": 1}, \"extra\": true}",
+    "expect": "hello_ack"
+  },
+  {
+    "name": "hello-ack-no-capabilities",
+    "wire": "{\"type\": \"hello_ack\"}",
+    "expect": "drop",
+    "strict_path": "hello_ack.capabilities"
+  },
+  {
+    "name": "hello-ack-missing-required",
+    "wire": "{\"type\": \"hello_ack\", \"capabilities\": {\"vision\": true, \"play\": true, \"actions\": []}}",
+    "expect": "drop",
+    "strict_path": "hello_ack.capabilities.state_schema"
+  },
+  {
+    "name": "hello-ack-bad-action",
+    "wire": "{\"type\": \"hello_ack\", \"capabilities\": {\"vision\": true, \"play\": true, \"actions\": [\"deploy\", \"fly\"], \"state_schema\": \"1.2\"}}",
+    "expect": "drop",
+    "strict_path": "hello_ack.capabilities.actions[1]"
+  },
+  {
+    "name": "hello-ack-bad-optionals",
+    "wire": "{\"type\": \"hello_ack\", \"capabilities\": {\"vision\": true, \"play\": true, \"actions\": [], \"state_schema\": \"1.2\", \"frame\": {\"formats\": [\"jpeg\", \"gif\"], \"max_bytes\": 0}, \"max_hz\": 0, \"models\": [{\"id\": \"policy\"}], \"retention\": {}}}",
+    "expect": "hello_ack"
+  },
+  {
+    "name": "state-valid",
+    "wire": "{\"type\": \"state\", \"seq\": 42, \"state\": {\"schema_version\": \"1.2\", \"in_fight\": true, \"unknown_nested\": {\"x\": 1}}}",
+    "expect": "state"
+  },
+  {
+    "name": "state-bad-seq",
+    "wire": "{\"type\": \"state\", \"seq\": \"42\", \"state\": {}}",
+    "expect": "drop",
+    "strict_path": "state.seq"
+  },
+  {
+    "name": "state-not-object",
+    "wire": "{\"type\": \"state\", \"seq\": 42, \"state\": []}",
+    "expect": "drop",
+    "strict_path": "state.state"
+  },
+  {
+    "name": "state-missing",
+    "wire": "{\"type\": \"state\", \"seq\": 42}",
+    "expect": "drop",
+    "strict_path": "state.state"
+  },
+  {
+    "name": "state-unknown-fields",
+    "wire": "{\"v\": \"1.9\", \"type\": \"state\", \"seq\": 43, \"state\": {}, \"timings\": {\"x\": 1}}",
+    "expect": "state"
+  }
+]

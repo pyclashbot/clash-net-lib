@@ -8,19 +8,21 @@ inference runtime: no transport, no models, no auth, no game logic.
 
 - Normative contract: [CONTRACT.md](CONTRACT.md)
 - Protocol name: **Clash Net Protocol (CNP)**
-- Version: `0.2.0`
+- Version: `0.3.0`
 - State schema: `1.2`
 - License: MIT
 
 ## Status
 
-`0.2.0` adds the optional reference WebSocket client (`clashnet.client`). The core is
-still shape-only: JSON Schema, Python types, `Vision`/`Policy` Protocols, a fixture
-vocabulary, and a conformance CLI. Consumer adapters live in consumer repositories.
+`0.2.0` added the optional reference WebSocket client (`clashnet.client`); `0.3.0` adds
+typed decoding at that boundary (`clashnet.decode`) and changes the client's Python
+return types. The wire format does not change. The core is still shape-only: JSON
+Schema, Python types, `Vision`/`Policy` Protocols, a fixture vocabulary, and a
+conformance CLI. Consumer adapters live in consumer repositories.
 
 ## Install
 
-`0.2.0` is not on PyPI yet. From this repository:
+`0.3.0` is not on PyPI yet. From this repository:
 
 ```bash
 uv sync --extra test
@@ -54,25 +56,73 @@ clashnet-conformance
 clashnet-conformance --json
 ```
 
+## Typed decoding
+
+`clashnet.decode` turns the untrusted result of `json.loads` into validated messages.
+It is the boundary the client uses; consumers can use it directly for messages they
+receive elsewhere.
+
+```python
+import json
+from clashnet.decode import DecodeError, decode_server_message
+
+raw = json.loads(text)  # object, not Any
+message = decode_server_message(raw)  # DecodedServerMessage | None
+if message is None:
+    ...  # unknown type or malformed body: drop the frame
+elif message["type"] == "play":
+    play = message["play"]  # DecodedPlay | None
+    mask = message.get("playable")  # list[bool] | list[int] | absent
+
+# strict mode raises with a precise path ("play.seq", "hello_ack.capabilities", ...)
+try:
+    decode_server_message(raw, strict=True)
+except DecodeError as error:
+    print(error.path, error.message)
+```
+
+Decoded shapes:
+
+- `DecodedPlayMessage` — `type`, `seq`, `play` (`DecodedPlay | None`), optional
+  `playable`.
+- `DecodedErrorMessage` — `type`, `error` (`code`/`message` when present), optional
+  `seq`.
+- `DecodedStateMessage` — `type`, `seq`, `state` as `Mapping[str, object]`; run
+  `validate_state` when you need the state schema.
+- `DecodedHelloAck` — `type`, validated `capabilities`.
+
+Coordinate pairs normalize to `tuple[float, float]`; booleans, `NaN`, and infinities are
+never numbers; `playable` is a bool mask or unique slot indices in `0..3`. Invalid
+optional fields are omitted rather than failing the message.
+
 ## Client
 
 The reference client is a thin synchronous WebSocket binding: `hello`/`hello_ack`,
 framing, base64, 30 KB fragmentation, `seq` correlation, and reconnect. It contains no
-capture, game logic, or model code.
+capture, game logic, or model code. Every inbound message is decoded before it is
+queued, so streaming calls only return validated messages.
 
 ```python
 from clashnet.client import Client
 
-with Client("wss://example/ws", consent_training=False) as client:
-    play = client.decide(jpeg_bytes, w=419, h=633)
-    action = play["play"]
+with Client(
+    "wss://example/ws",
+    consent_training=False,
+    headers={"Authorization": "Bearer ..."},  # -> additional_headers
+    hello_metadata={"region": "eu"},  # merged into hello (reserved keys win)
+    model_version="policy-2026-07",  # -> hello.client.model_version
+) as client:
+    play_message = client.decide(jpeg_bytes, w=419, h=633)  # DecodedPlayMessage
+    play = play_message["play"]  # DecodedPlay | None (null is valid)
 
 # streaming (non-blocking send + poll)
 client = Client("wss://example/ws", consent_training=False)
-client.connect()
+client.connect()  # -> Capabilities
 client.send_frame(jpeg_bytes, w=419, h=633, seq=1, want=("state", "play"))
-message = client.poll(timeout=0.5)
+message = client.poll(timeout=0.5)  # DecodedServerMessage | None
 client.close()
+
+print(client.dropped)  # inbound messages rejected by the decoder
 
 # one-shot helpers
 from clashnet.client import decide, infer
@@ -81,11 +131,17 @@ play = decide("wss://example/ws", jpeg_bytes, w=419, h=633, consent_training=Fal
 state = infer("wss://example/ws", jpeg_bytes, w=419, h=633)
 ```
 
+`hello_metadata` never overwrites `v`, `type`, `session_id`, or `client`.
+`headers` must map `str` keys to `str` values (otherwise `ValueError`).
+Undecodable inbound messages are dropped and counted by `dropped`; they never appear in
+`poll()` / `drain()` / `request()`.
+
 ## Layout
 
 ```
 CONTRACT.md                  normative contract
 src/clashnet/types.py        TypedDicts for messages, state, action
+src/clashnet/decode.py       typed decoding for inbound server messages
 src/clashnet/protocols.py    Vision and Policy Protocols
 src/clashnet/vocab.py        fixture vocabulary + stable hash
 src/clashnet/schema/         JSON Schema (source of truth)
@@ -103,6 +159,9 @@ tests/                       schema + fixture + client tests
 - Unknown fields are ignored; unknown cards and unit classes pass through as strings.
 - Additive changes within a minor; breaking changes bump the major.
 - Servers fill defaults; clients must tolerate missing optional fields.
+- `0.3.0` changes the Python return types of `clashnet.client` (decoded messages,
+  `state` as `Mapping[str, object]`, `play` possibly `None`). The wire format and the
+  `clashnet` type names are unchanged.
 
 ## License
 
