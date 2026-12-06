@@ -18,6 +18,7 @@ from clashnet.client import (
     Client,
     ClientNotConnected,
     ClientTimeout,
+    InvalidAckError,
     ServerError,
     build_frame,
     build_hello,
@@ -195,6 +196,7 @@ def test_client_handshake() -> None:
         assert client.connected
         assert client.capabilities == CAPABILITIES
         assert client.dropped == 0
+        assert client.unknown_types == 0
 
 
 def test_client_infer() -> None:
@@ -222,7 +224,7 @@ def test_client_decide_sends_consent() -> None:
                 "game_s": 1.0,
                 "source": "test",
             }
-            assert message["playable"] == [0]
+            assert message["playable"] == (True, False, False, False)
         frame = [item for item in received if item["type"] == "frame"][-1]
         assert frame["want"] == ["play"]
         assert frame["consent"] == {"training": True}
@@ -244,7 +246,12 @@ def test_client_decide_accepts_null_play() -> None:
 
     with serve_script(script) as (url, _), Client(url) as client:
         message = client.decide(b"jpeg", w=419, h=633)
-        assert message == {"type": "play", "seq": 1, "play": None, "playable": [0, 1]}
+        assert message == {
+            "type": "play",
+            "seq": 1,
+            "play": None,
+            "playable": (True, True, False, False),
+        }
 
 
 def test_client_poll_returns_newest() -> None:
@@ -280,10 +287,35 @@ def test_drain_only_returns_decoded_messages_and_counts_drops() -> None:
         messages = collect(client, 1)
         assert [item["type"] for item in messages] == ["state"]
         deadline = time.monotonic() + 2.0
-        while client.dropped < 4 and time.monotonic() < deadline:
+        while (
+            client.dropped < 3 or client.unknown_types < 1
+        ) and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert client.dropped == 4
+        assert client.dropped == 3
+        assert client.unknown_types == 1
         time.sleep(0.05)
+        assert client.drain() == []
+
+
+def test_unknown_types_are_not_counted_as_drops() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        return [
+            {"type": "mystery", "seq": message["seq"]},
+            {"type": "future_extension"},
+            {"type": "state", "seq": "bad", "state": STATE},
+        ]
+
+    with serve_script(script) as (url, _), Client(url) as client:
+        client.send_frame(b"jpeg", w=419, h=633, seq=7)
+        deadline = time.monotonic() + 2.0
+        while (
+            client.unknown_types < 2 or client.dropped < 1
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.unknown_types == 2
+        assert client.dropped == 1
         assert client.drain() == []
 
 
@@ -328,20 +360,83 @@ def test_client_request_timeout() -> None:
         client.decide(b"jpeg", w=419, h=633, timeout=0.2)
 
 
-def test_malformed_hello_ack_does_not_connect() -> None:
+def test_malformed_hello_ack_is_fatal() -> None:
     def script(message: dict[str, object]) -> list[dict[str, object] | str]:
         if message.get("type") == "hello":
             return [{"v": "0.1", "type": "hello_ack", "capabilities": {"vision": True}}]
         return []
 
     with serve_script(script) as (url, _):
-        client = Client(url, connect_timeout=0.2)
-        with pytest.raises(ClientTimeout):
+        client = Client(url, connect_timeout=5.0)
+        with pytest.raises(InvalidAckError) as caught:
             client.connect()
+        assert "hello_ack.capabilities" in str(caught.value)
         assert not client.connected
         assert client.capabilities is None
         assert client.dropped >= 1
         client.close()
+
+
+def test_handle_overflow_message_is_a_counted_drop() -> None:
+    client = Client("ws://127.0.0.1:1")
+    message = {
+        "type": "play",
+        "seq": 1,
+        "play": {"type": "deploy", "game_s": 10**400, "xy_px": [10**400, 0]},
+    }
+    try:
+        client._handle(json.dumps(message))
+        assert client.dropped == 1
+        assert client.unknown_types == 0
+        assert client.pending == 0
+    finally:
+        client.close()
+
+
+def test_handle_decoder_bug_is_a_counted_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Client("ws://127.0.0.1:1")
+
+    def boom(payload: object) -> object:
+        raise RuntimeError("decoder bug")
+
+    monkeypatch.setattr("clashnet.client.decode_server_message", boom)
+    try:
+        client._handle(json.dumps({"type": "state", "seq": 1, "state": {}}))
+        assert client.dropped == 1
+        assert client.pending == 0
+    finally:
+        client.close()
+
+
+def test_open_passes_transport_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    captured: list[dict[str, object]] = []
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        captured.append(kwargs)
+        return FakeConnection([])
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+
+    client = Client("ws://fake", connect_timeout=7.0)
+    try:
+        client._open()
+        assert captured[0]["max_size"] == 1 << 20
+        assert captured[0]["open_timeout"] == 7.0
+        assert "additional_headers" not in captured[0]
+    finally:
+        client.close()
+
+    with_headers = Client("ws://fake", connect_timeout=7.0, headers={"X-Token": "secret"})
+    try:
+        with_headers._open()
+        assert captured[1]["open_timeout"] == 7.0
+        assert captured[1]["additional_headers"] == {"X-Token": "secret"}
+    finally:
+        with_headers.close()
 
 
 def test_send_frame_before_connect() -> None:

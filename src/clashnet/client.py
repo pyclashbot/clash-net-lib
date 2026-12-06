@@ -5,7 +5,11 @@ transport: install ``clash-net-lib[client]`` to use it. It requires ``websockets
 when a connection is opened, so ``import clashnet`` never pulls in a transport.
 
 Every inbound message is decoded by :func:`clashnet.decode.decode_server_message` before
-it reaches a queue, so callers only ever see validated, typed messages.
+it reaches a queue, so callers only ever see structurally validated, typed messages.
+Malformed input is dropped and counted by :attr:`Client.dropped`; message types this
+client does not know are ignored and counted by :attr:`Client.unknown_types`. An invalid
+``hello_ack`` is fatal: :meth:`Client.connect` raises :class:`InvalidAckError` instead of
+timing out.
 
 The client is synchronous and built for a game loop:
 
@@ -30,9 +34,11 @@ from collections.abc import Mapping, Sequence
 from typing import Literal, Protocol, TypedDict, Unpack
 
 from .decode import (
+    SERVER_MESSAGE_TYPES,
     DecodedPlayMessage,
     DecodedServerMessage,
     DecodedStateMessage,
+    DecodeError,
     decode_server_message,
 )
 from .types import (
@@ -49,6 +55,7 @@ __all__ = [
     "ClientError",
     "ClientNotConnected",
     "ClientTimeout",
+    "InvalidAckError",
     "ServerError",
     "build_frame",
     "build_hello",
@@ -80,6 +87,10 @@ class ServerError(ClientError):
         self.code = code
         self.message = message
         super().__init__(f"{code}: {message}")
+
+
+class InvalidAckError(ClientError):
+    """Raised when the server's ``hello_ack`` fails capability validation."""
 
 
 class _Connection(Protocol):
@@ -249,6 +260,7 @@ class Client:
         self._last_error: str | None = None
         self._seq = itertools.count(1)
         self._dropped = 0
+        self._unknown_types = 0
 
     def __enter__(self) -> Client:
         if not self.connected:
@@ -278,9 +290,19 @@ class Client:
 
     @property
     def dropped(self) -> int:
-        """Number of inbound messages rejected by the decoder (never queued)."""
+        """Number of inbound messages that were malformed and rejected (never queued)."""
         with self._cv:
             return self._dropped
+
+    @property
+    def unknown_types(self) -> int:
+        """Number of inbound messages with a ``type`` this client does not know.
+
+        Unknown types are a forward-compatibility signal, not garbage: they are kept
+        separate from :attr:`dropped`.
+        """
+        with self._cv:
+            return self._unknown_types
 
     @property
     def pending(self) -> int:
@@ -584,9 +606,14 @@ class Client:
         except (TypeError, ValueError):
             self._record_drop()
             return
-        message = decode_server_message(payload)
-        if message is None:
+        try:
+            message = decode_server_message(payload)
+        except Exception:
+            # No decoder bug may escape into the transport loop and recycle the socket.
             self._record_drop()
+            return
+        if message is None:
+            self._handle_undecodable(payload)
             return
         if message["type"] == "hello_ack":
             capabilities = message["capabilities"]
@@ -598,9 +625,40 @@ class Client:
             self._rx.append(message)
             self._cv.notify_all()
 
+    def _handle_undecodable(self, payload: object) -> None:
+        kind = _payload_type(payload)
+        if kind == "hello_ack":
+            self._record_drop()
+            raise InvalidAckError(_ack_validation_detail(payload))
+        if kind is not None and kind not in SERVER_MESSAGE_TYPES:
+            self._record_unknown_type()
+            return
+        self._record_drop()
+
     def _record_drop(self) -> None:
         with self._cv:
             self._dropped += 1
+
+    def _record_unknown_type(self) -> None:
+        with self._cv:
+            self._unknown_types += 1
+
+
+def _payload_type(payload: object) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    kind = payload.get("type")
+    return kind if isinstance(kind, str) else None
+
+
+def _ack_validation_detail(payload: object) -> str:
+    try:
+        decode_server_message(payload, strict=True)
+    except DecodeError as error:
+        return f"invalid hello_ack ({error.path}: {error.message})"
+    except Exception:
+        return "invalid hello_ack"
+    return "invalid hello_ack"
 
 
 def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
