@@ -74,7 +74,8 @@ FULL_PLAY_DECODED = {
         "source": "remote-policy",
         "model": {"id": "policy", "version": "2026-07"},
     },
-    "playable": [0, 2],
+    "playable": (True, False, True, False),
+    "timings": {"server_ms": 410},
 }
 
 
@@ -98,8 +99,9 @@ def test_typed_dict_shapes_match_the_design() -> None:
     assert DecodedStateMessage.__required_keys__ == frozenset({"type", "seq", "state"})
     assert DecodedHelloAck.__required_keys__ == frozenset({"type", "capabilities"})
     assert DecodedErrorMessage.__required_keys__ == frozenset({"type", "error"})
+    assert DecodedPlay.__required_keys__ == frozenset({"type"})
     assert DecodedPlay.__optional_keys__ == frozenset(
-        {"type", "slot", "card", "xy_px", "xy_norm", "game_s", "source", "model"}
+        {"slot", "card", "xy_px", "xy_norm", "game_s", "source", "model"}
     )
     hints = get_type_hints(DecodedPlayMessage)
     assert hints["play"] == DecodedPlay | None
@@ -151,6 +153,82 @@ def test_full_play_message_normalizes_and_drops_unknown_fields() -> None:
     message = decode_server_message(FULL_PLAY)
     assert message == FULL_PLAY_DECODED
     assert decode_server_message(FULL_PLAY, strict=True) == FULL_PLAY_DECODED
+
+
+CONTRACT_PLAY = {
+    "v": "0.1",
+    "type": "play",
+    "seq": 42,
+    "play": {
+        "type": "deploy",
+        "slot": 2,
+        "card": "Hog Rider",
+        "xy_px": [212, 410],
+        "xy_norm": [0.51, 0.84],
+        "cell": 87,
+        "game_s": 118.4,
+        "source": "remote-policy",
+        "model": {"id": "policy", "version": "2026-07"},
+        "confidence": 0.42,
+    },
+    "playable": [0, 1, 3],
+    "model": {"id": "policy", "version": "2026-07"},
+    "timings": {"server_ms": 410},
+}
+
+
+def test_contract_play_example_preserves_envelope_model_and_timings() -> None:
+    message = decode_server_message(CONTRACT_PLAY)
+    assert message is not None
+    assert message["type"] == "play"
+    assert message["model"] == {"id": "policy", "version": "2026-07"}
+    assert message["timings"] == {"server_ms": 410}
+    assert message["playable"] == (True, True, False, True)
+    assert message["play"] is not None
+    assert message["play"]["model"] == {"id": "policy", "version": "2026-07"}
+
+
+def test_envelope_model_and_play_model_are_independent() -> None:
+    raw = {
+        "type": "play",
+        "seq": 1,
+        "play": {"type": "none", "model": {"id": "play-model", "version": "1"}},
+        "model": {"id": "envelope-model", "version": "2"},
+    }
+    message = decode_play_message(raw)
+    assert message is not None
+    assert message["model"] == {"id": "envelope-model", "version": "2"}
+    assert message["play"] is not None
+    assert message["play"]["model"] == {"id": "play-model", "version": "1"}
+
+
+@pytest.mark.parametrize(
+    "timings",
+    [None, [], "slow", 7, True],
+    ids=["null", "list", "string", "int", "bool"],
+)
+def test_play_timings_must_be_an_object(timings: object) -> None:
+    raw = {"type": "play", "seq": 1, "play": None, "timings": timings}
+    assert decode_play_message(raw) == {"type": "play", "seq": 1, "play": None}
+
+
+@pytest.mark.parametrize(
+    "timings",
+    [None, [], "slow", 7, True],
+    ids=["null", "list", "string", "int", "bool"],
+)
+def test_state_timings_must_be_an_object(timings: object) -> None:
+    raw = {"type": "state", "seq": 1, "state": {}, "timings": timings}
+    assert decode_state_message(raw) == {"type": "state", "seq": 1, "state": {}}
+
+
+def test_envelope_model_is_tolerant_and_optional() -> None:
+    base = {"type": "play", "seq": 1, "play": None}
+    assert decode_play_message({**base, "model": {"id": "p", "version": 7}}) == {
+        **base,
+        "model": {"id": "p"},
+    }
+    assert decode_play_message({**base, "model": "policy"}) == base
 
 
 def test_play_null_is_a_valid_message() -> None:
@@ -296,6 +374,7 @@ def test_nan_and_infinity_are_rejected_through_the_real_json_path() -> None:
         ([[1, 2], [3, 4]], None),
         ([float("nan"), 1], None),
         ([float("inf"), 1], None),
+        ([10**400, 1], None),
         ("1,2", None),
         (None, None),
     ],
@@ -312,6 +391,7 @@ def test_nan_and_infinity_are_rejected_through_the_real_json_path() -> None:
         "nested",
         "nan",
         "infinity",
+        "overflow",
         "string",
         "null",
     ],
@@ -329,18 +409,56 @@ def test_coordinate_pair_returns_a_float_tuple() -> None:
     assert type(result[0]) is float
 
 
+OVERFLOW = 10**400
+
+
+def test_overflowing_numbers_are_malformed_not_overflow_errors() -> None:
+    payloads: list[dict[str, object]] = [
+        {"type": "play", "seq": 1, "play": {"type": "deploy", "game_s": OVERFLOW}},
+        {"type": "play", "seq": 2, "play": {"type": "deploy", "xy_px": [OVERFLOW, 0]}},
+        {"type": "play", "seq": 3, "play": {"type": "deploy", "xy_px": [0, OVERFLOW]}},
+        {"type": "play", "seq": 4, "play": {"type": "deploy", "xy_norm": [0, OVERFLOW]}},
+        {"type": "hello_ack", "capabilities": {**CAPABILITIES, "max_hz": OVERFLOW}},
+    ]
+    paths = [
+        "play.play.game_s",
+        "play.play.xy_px[0]",
+        "play.play.xy_px[1]",
+        "play.play.xy_norm[1]",
+        "hello_ack.capabilities.max_hz",
+    ]
+    for payload, path in zip(payloads, paths, strict=True):
+        assert decode_server_message(payload) is None
+        with pytest.raises(DecodeError) as caught:
+            decode_server_message(payload, strict=True)
+        assert caught.value.path == path
+        assert caught.value.message == "number is too large to represent as a float"
+
+
+def test_overflow_is_dropped_by_field_parsers_without_raising() -> None:
+    play = {"type": "deploy", "game_s": OVERFLOW, "xy_px": [OVERFLOW, OVERFLOW]}
+    assert parse_play(play) is None
+    assert parse_capabilities({**CAPABILITIES, "max_hz": OVERFLOW}) is None
+    assert parse_coord_pair({"xy_px": [OVERFLOW, 0]}, "xy_px") is None
+
+
 # ---- playable ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ([True, False, True, False], [True, False, True, False]),
-        ([False], [False]),
-        ([], []),
-        ([0], [0]),
-        ([0, 1, 3], [0, 1, 3]),
-        ([3, 2, 1, 0], [3, 2, 1, 0]),
+        ([True, False, True, False], (True, False, True, False)),
+        ([False, False, False, False], (False, False, False, False)),
+        ([True, True, True, True], (True, True, True, True)),
+        ([False], None),
+        ([True], None),
+        ([True, False], None),
+        ([True] * 10, None),
+        ([], (False, False, False, False)),
+        ([0], (True, False, False, False)),
+        ([0, 1, 3], (True, True, False, True)),
+        ([3, 2, 1, 0], (True, True, True, True)),
         ([4], None),
         ([-1], None),
         ([0, 4], None),
@@ -356,7 +474,12 @@ def test_coordinate_pair_returns_a_float_tuple() -> None:
     ],
     ids=[
         "bool-mask",
-        "single-bool",
+        "bool-mask-all-false",
+        "bool-mask-all-true",
+        "bool-mask-1",
+        "bool-mask-short",
+        "bool-mask-2",
+        "bool-mask-10",
         "empty",
         "single-index",
         "indices",
@@ -375,9 +498,14 @@ def test_coordinate_pair_returns_a_float_tuple() -> None:
         "object",
     ],
 )
-def test_parse_playable(value: object, expected: list[bool] | list[int] | None) -> None:
+def test_parse_playable(value: object, expected: tuple[bool, bool, bool, bool] | None) -> None:
     assert parse_playable({"playable": value}) == expected
     assert parse_playable({}) is None
+
+
+def test_parse_playable_canonicalizes_index_lists() -> None:
+    assert parse_playable({"playable": [0, 2, 3]}) == (True, False, True, True)
+    assert parse_playable({"playable": []}) == (False, False, False, False)
 
 
 def test_invalid_playable_is_omitted_not_fatal() -> None:
@@ -444,9 +572,10 @@ def test_state_envelope_keeps_nested_state_opaque() -> None:
     state = {"schema_version": "1.2", "in_fight": True, "units": [{"bbox": [1, 2, 3, 4]}]}
     raw = {"v": "1.9", "type": "state", "seq": 42, "state": state, "timings": {"x": 1}}
     message = decode_state_message(raw)
-    assert message == {"type": "state", "seq": 42, "state": state}
+    assert message == {"type": "state", "seq": 42, "state": state, "timings": {"x": 1}}
     assert message is not None
     assert message["state"] is state
+    assert message["timings"] == {"x": 1}
     assert type(message["state"]) is dict
     assert decode_server_message(raw, strict=True) == message
 
@@ -663,8 +792,8 @@ def test_decoded_values_have_concrete_builtin_types() -> None:
     assert type(play["xy_norm"][1]) is float
     assert type(play["model"]) is dict
     assert all(type(value) is str for value in play["model"].values())
-    assert type(message["playable"]) is list
-    assert all(type(value) is int for value in message["playable"])
+    assert type(message["playable"]) is tuple
+    assert all(type(value) is bool for value in message["playable"])
 
 
 def test_decoded_capabilities_have_concrete_builtin_types() -> None:

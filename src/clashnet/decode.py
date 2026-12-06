@@ -1,23 +1,29 @@
 """Typed decoding for CNP server messages.
 
 The wire is untrusted JSON. This module accepts the result of ``json.loads`` (an
-``object``) and returns typed, normalized values. Unknown fields are ignored; malformed
-messages are dropped (``None``) by default, or raise :class:`DecodeError` when
-``strict=True``.
+``object``) and returns structurally validated, normalized values. This is *not*
+JSON-Schema validation: tolerance is deliberate, and several payloads that
+``clashnet.validate`` rejects (missing ``v``, bool ``playable``, out-of-range slots,
+partial deploy actions, ...) still decode here. See "Divergence from
+``clashnet.validate``" in ``docs/typed-decoding.md`` for the pinned difference.
+
+Unknown fields are ignored; malformed messages are dropped (``None``) by default, or
+raise :class:`DecodeError` when ``strict=True``.
 
 Narrowing is ``isinstance`` only: no ``Any`` and no unvalidated ``cast`` escapes into
 callers. The public ``decode_*`` helpers are lenient; the private ``_decode_*`` helpers
 raise :class:`DecodeError` with a precise path so ``decode_server_message`` can report
-where validation failed.
+where structural validation failed.
 """
 
 import math
 from collections.abc import Callable, Mapping
-from typing import Literal, NotRequired, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 from .types import ActionType, Capabilities, FrameCaps, ImageFormat, ModelRef, Retention
 
 __all__ = [
+    "SERVER_MESSAGE_TYPES",
     "CoordKey",
     "DecodeError",
     "DecodedErrorInfo",
@@ -44,10 +50,9 @@ __all__ = [
 
 type CoordKey = Literal["xy_px", "xy_norm"]
 type PlayKind = ActionType
-type PlayableMask = list[bool] | list[int]
+type PlayableMask = tuple[bool, bool, bool, bool]
 
-_ACTION_NAMES = ("deploy", "none", "ability")
-_IMAGE_FORMATS = ("jpeg", "webp", "png")
+_PLAYABLE_SLOTS = 4
 
 
 class DecodeError(ValueError):
@@ -71,10 +76,15 @@ class ModelInfo(TypedDict, total=False):
     version: str
 
 
-class DecodedPlay(TypedDict, total=False):
-    """A normalized play action; permissive where consumers tolerate missing fields."""
+class _DecodedPlayBase(TypedDict):
+    """Required part of a decoded play: the kind is always validated and present."""
 
     type: PlayKind
+
+
+class DecodedPlay(_DecodedPlayBase, total=False):
+    """A normalized play action; permissive where consumers tolerate missing fields."""
+
     slot: int
     card: str
     xy_px: tuple[float, float]
@@ -85,12 +95,14 @@ class DecodedPlay(TypedDict, total=False):
 
 
 class DecodedPlayMessage(TypedDict):
-    """A validated ``play`` envelope. ``play`` may be ``null`` (contract §4.2)."""
+    """A structurally validated ``play`` envelope. ``play`` may be ``null`` (§4.2)."""
 
     type: Literal["play"]
     seq: int
     play: DecodedPlay | None
     playable: NotRequired[PlayableMask]
+    model: NotRequired[ModelInfo]
+    timings: NotRequired[Mapping[str, object]]
 
 
 class DecodedErrorInfo(TypedDict, total=False):
@@ -101,7 +113,7 @@ class DecodedErrorInfo(TypedDict, total=False):
 
 
 class DecodedErrorMessage(TypedDict):
-    """A validated ``error`` envelope."""
+    """A structurally validated ``error`` envelope."""
 
     type: Literal["error"]
     error: DecodedErrorInfo
@@ -109,7 +121,7 @@ class DecodedErrorMessage(TypedDict):
 
 
 class DecodedStateMessage(TypedDict):
-    """A validated ``state`` envelope.
+    """A structurally validated ``state`` envelope.
 
     ``state`` stays an opaque mapping here: vision-state schema normalization belongs to
     the vision layer, not the transport/decision decoder. Use
@@ -119,10 +131,11 @@ class DecodedStateMessage(TypedDict):
     type: Literal["state"]
     seq: int
     state: Mapping[str, object]
+    timings: NotRequired[Mapping[str, object]]
 
 
 class DecodedHelloAck(TypedDict):
-    """A validated ``hello_ack`` envelope."""
+    """A structurally validated ``hello_ack`` envelope."""
 
     type: Literal["hello_ack"]
     capabilities: Capabilities
@@ -150,11 +163,34 @@ def _as_int(value: object) -> int | None:
     return value
 
 
-def _as_number(value: object) -> float | None:
+class _Unrepresentable:
+    """Marker for an ``int`` whose magnitude overflows ``float``."""
+
+
+_UNREPRESENTABLE = _Unrepresentable()
+
+
+def _as_number(value: object) -> float | _Unrepresentable | None:
+    """Return a finite float, ``None`` for non-numbers, or the overflow marker.
+
+    Never raises: an integer too large for ``float`` becomes ``_UNREPRESENTABLE`` so
+    callers can decide between omitting the field and rejecting the message.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return _UNREPRESENTABLE
     return number if math.isfinite(number) else None
+
+
+def _number(value: object, path: str) -> float | None:
+    """Like ``_as_number``, but an unrepresentable integer is a validation error."""
+    number = _as_number(value)
+    if isinstance(number, _Unrepresentable):
+        raise DecodeError(path, "number is too large to represent as a float")
+    return number
 
 
 def _as_bool(value: object) -> bool | None:
@@ -214,16 +250,29 @@ def _require_list(value: object, path: str) -> list[object]:
 # ---- field parsers ------------------------------------------------------
 
 
-def parse_coord_pair(raw: Mapping[str, object], key: CoordKey) -> tuple[float, float] | None:
-    """Parse an untrusted two-number coordinate pair, excluding booleans and NaN/inf."""
+def _coord_pair(
+    raw: Mapping[str, object], key: CoordKey, path: str
+) -> tuple[float, float] | None:
     value = raw.get(key)
     if not isinstance(value, list | tuple) or len(value) != 2:
         return None
-    first = _as_number(value[0])
-    second = _as_number(value[1])
+    first = _number(value[0], f"{path}[0]")
+    second = _number(value[1], f"{path}[1]")
     if first is None or second is None:
         return None
     return first, second
+
+
+def parse_coord_pair(raw: Mapping[str, object], key: CoordKey) -> tuple[float, float] | None:
+    """Parse an untrusted two-number coordinate pair.
+
+    Excludes booleans, NaN/inf, and integers too large for a float; any failure yields
+    ``None`` so a lenient caller can omit the field.
+    """
+    try:
+        return _coord_pair(raw, key, key)
+    except DecodeError:
+        return None
 
 
 def parse_model_info(raw: object) -> ModelInfo | None:
@@ -287,13 +336,13 @@ def _parse_play(raw: object, path: str) -> DecodedPlay:
     source = _as_str(data.get("source"))
     if source is not None:
         play["source"] = source
-    game_s = _as_number(data.get("game_s"))
+    game_s = _number(data.get("game_s"), f"{path}.game_s")
     if game_s is not None:
         play["game_s"] = game_s
-    xy_px = parse_coord_pair(data, "xy_px")
+    xy_px = _coord_pair(data, "xy_px", f"{path}.xy_px")
     if xy_px is not None:
         play["xy_px"] = xy_px
-    xy_norm = parse_coord_pair(data, "xy_norm")
+    xy_norm = _coord_pair(data, "xy_norm", f"{path}.xy_norm")
     if xy_norm is not None:
         play["xy_norm"] = xy_norm
     model = parse_model_info(data.get("model"))
@@ -311,18 +360,28 @@ def parse_play(raw: object) -> DecodedPlay | None:
 
 
 def parse_playable(raw: Mapping[str, object]) -> PlayableMask | None:
-    """Parse ``playable`` as a boolean mask or a list of unique 0-3 slot indices."""
+    """Parse ``playable`` as a canonical four-slot deployability mask.
+
+    Accepts either exactly four booleans or a list of unique slot indices in ``0..3``;
+    an index list is converted to the mask, including ``[]`` -> all ``False``. Anything
+    else (wrong length, mixed types, out-of-range, duplicates, non-list) yields ``None``.
+    """
     value = raw.get("playable")
     if not isinstance(value, list):
         return None
+    if not value:
+        return (False, False, False, False)
     if all(isinstance(entry, bool) for entry in value):
-        return [entry for entry in value if isinstance(entry, bool)]
+        mask = [entry for entry in value if isinstance(entry, bool)]
+        if len(mask) != _PLAYABLE_SLOTS:
+            return None
+        return (mask[0], mask[1], mask[2], mask[3])
     slots = [entry for entry in value if isinstance(entry, int) and not isinstance(entry, bool)]
     if len(slots) != len(value) or any(slot < 0 or slot > 3 for slot in slots):
         return None
     if len(set(slots)) != len(slots):
         return None
-    return slots
+    return (0 in slots, 1 in slots, 2 in slots, 3 in slots)
 
 
 def _parse_error_info(raw: Mapping[str, object]) -> DecodedErrorInfo:
@@ -389,7 +448,7 @@ def _parse_capabilities(raw: object, path: str) -> Capabilities:
     frame = _parse_frame_caps(data.get("frame"))
     if frame is not None:
         caps["frame"] = frame
-    max_hz = _as_number(data.get("max_hz"))
+    max_hz = _number(data.get("max_hz"), f"{path}.max_hz")
     if max_hz is not None and max_hz > 0:
         caps["max_hz"] = max_hz
     models = _parse_models(data.get("models"))
@@ -425,6 +484,12 @@ def _decode_play_message(raw: object) -> DecodedPlayMessage:
     playable = parse_playable(data)
     if playable is not None:
         message["playable"] = playable
+    model = parse_model_info(data.get("model"))
+    if model is not None:
+        message["model"] = model
+    timings = _as_mapping(data.get("timings"))
+    if timings is not None:
+        message["timings"] = timings
     return message
 
 
@@ -446,7 +511,11 @@ def _decode_state_message(raw: object) -> DecodedStateMessage:
         raise DecodeError("state.type", "message type must be 'state'")
     seq = _require_int(data.get("seq"), "state.seq")
     state = _require_mapping(data.get("state"), "state.state")
-    return {"type": "state", "seq": seq, "state": state}
+    message: DecodedStateMessage = {"type": "state", "seq": seq, "state": state}
+    timings = _as_mapping(data.get("timings"))
+    if timings is not None:
+        message["timings"] = timings
+    return message
 
 
 def _decode_hello_ack(raw: object) -> DecodedHelloAck:
@@ -458,7 +527,7 @@ def _decode_hello_ack(raw: object) -> DecodedHelloAck:
 
 
 def decode_play_message(raw: object) -> DecodedPlayMessage | None:
-    """Decode and validate a ``play`` envelope, or return None if malformed."""
+    """Decode a ``play`` envelope structurally, or return None if malformed."""
     try:
         return _decode_play_message(raw)
     except DecodeError:
@@ -466,7 +535,7 @@ def decode_play_message(raw: object) -> DecodedPlayMessage | None:
 
 
 def decode_error_message(raw: object) -> DecodedErrorMessage | None:
-    """Decode and validate an ``error`` envelope, or return None if malformed."""
+    """Decode an ``error`` envelope structurally, or return None if malformed."""
     try:
         return _decode_error_message(raw)
     except DecodeError:
@@ -474,7 +543,7 @@ def decode_error_message(raw: object) -> DecodedErrorMessage | None:
 
 
 def decode_state_message(raw: object) -> DecodedStateMessage | None:
-    """Decode a ``state`` envelope; the nested state stays vision-owned."""
+    """Decode a ``state`` envelope structurally; the nested state stays vision-owned."""
     try:
         return _decode_state_message(raw)
     except DecodeError:
@@ -482,7 +551,7 @@ def decode_state_message(raw: object) -> DecodedStateMessage | None:
 
 
 def decode_hello_ack(raw: object) -> DecodedHelloAck | None:
-    """Decode a ``hello_ack`` envelope and validate its capabilities."""
+    """Decode a ``hello_ack`` envelope and structurally validate its capabilities."""
     try:
         return _decode_hello_ack(raw)
     except DecodeError:
@@ -495,6 +564,8 @@ _DECODERS: dict[str, Callable[[object], DecodedServerMessage]] = {
     "state": _decode_state_message,
     "hello_ack": _decode_hello_ack,
 }
+
+SERVER_MESSAGE_TYPES: Final[frozenset[str]] = frozenset(_DECODERS)
 
 
 def decode_server_message(raw: object, *, strict: bool = False) -> DecodedServerMessage | None:
