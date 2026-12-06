@@ -16,5 +16,6 @@ jobs:
           python-version: "3.12"
       - run: uv sync --extra test
       - run: uv run ruff check .
+      - run: uv run ty check src tests
       - run: uv run pytest
       - run: uv run clashnet-conformance
