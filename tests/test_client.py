@@ -197,6 +197,32 @@ def test_client_handshake() -> None:
         assert client.capabilities == CAPABILITIES
         assert client.dropped == 0
         assert client.unknown_types == 0
+        assert client.drain() == []
+        assert client.poll() is None
+
+
+def test_capabilities_property_returns_a_copy() -> None:
+    with serve_script() as (url, _), Client(url) as client:
+        first = client.capabilities
+        assert first is not None
+        first["vision"] = False
+        first["actions"].append("ability")
+        second = client.capabilities
+        assert second is not None
+        assert second["vision"] is True
+        assert second["actions"] == CAPABILITIES["actions"]
+
+
+def test_connect_returns_a_copy_of_capabilities() -> None:
+    with serve_script() as (url, _):
+        client = Client(url)
+        try:
+            capabilities = client.connect()
+            capabilities["play"] = False
+            assert client.capabilities is not None
+            assert client.capabilities["play"] is True
+        finally:
+            client.close()
 
 
 def test_client_infer() -> None:
@@ -374,6 +400,8 @@ def test_malformed_hello_ack_is_fatal() -> None:
         assert not client.connected
         assert client.capabilities is None
         assert client.dropped >= 1
+        assert client.last_drop_reason is not None
+        assert "hello_ack.capabilities" in client.last_drop_reason
         client.close()
 
 
@@ -389,6 +417,10 @@ def test_handle_overflow_message_is_a_counted_drop() -> None:
         assert client.dropped == 1
         assert client.unknown_types == 0
         assert client.pending == 0
+        assert (
+            client.last_drop_reason
+            == "play.play.game_s: number is too large to represent as a float"
+        )
     finally:
         client.close()
 
@@ -406,6 +438,70 @@ def test_handle_decoder_bug_is_a_counted_drop(
         client._handle(json.dumps({"type": "state", "seq": 1, "state": {}}))
         assert client.dropped == 1
         assert client.pending == 0
+        assert client.last_drop_reason == "message: decoder failure"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_for_invalid_json() -> None:
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("{not json")
+        assert client.dropped == 1
+        assert client.last_drop_reason == "message: invalid JSON"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_for_non_object() -> None:
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("123")
+        assert client.dropped == 1
+        assert client.last_drop_reason == "message: must be a JSON object"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_never_echoes_payload_values() -> None:
+    token = "SECRET-TOKEN-abc123"
+    number = 987654321012345
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle(
+            json.dumps(
+                {
+                    "type": "play",
+                    "seq": number,
+                    "play": {
+                        "type": "deploy",
+                        "game_s": 10**400,
+                        "source": token,
+                        "card": token,
+                    },
+                }
+            )
+        )
+        reason = client.last_drop_reason
+        assert reason == "play.play.game_s: number is too large to represent as a float"
+        assert reason is not None
+        assert token not in reason
+        assert str(number) not in reason
+    finally:
+        client.close()
+
+
+def test_unknown_types_do_not_set_last_drop_reason() -> None:
+    token = "SECRET-TOKEN-abc123"
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("{not json")
+        previous = client.last_drop_reason
+        client._handle(json.dumps({"type": "mystery", "token": token}))
+        assert client.unknown_types == 1
+        assert client.dropped == 1
+        assert client.last_drop_reason == previous
+        assert token not in (client.last_drop_reason or "")
     finally:
         client.close()
 

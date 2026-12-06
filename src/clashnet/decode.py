@@ -36,6 +36,7 @@ __all__ = [
     "ModelInfo",
     "PlayKind",
     "PlayableMask",
+    "QueuedServerMessage",
     "decode_error_message",
     "decode_hello_ack",
     "decode_play_message",
@@ -144,6 +145,10 @@ class DecodedHelloAck(TypedDict):
 type DecodedServerMessage = (
     DecodedPlayMessage | DecodedErrorMessage | DecodedStateMessage | DecodedHelloAck
 )
+
+# ``hello_ack`` is consumed by the client handshake and never queued, so streaming and
+# request callers see this narrower union.
+type QueuedServerMessage = DecodedPlayMessage | DecodedErrorMessage | DecodedStateMessage
 
 
 # ---- narrowing helpers --------------------------------------------------

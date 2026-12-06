@@ -6,7 +6,7 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import get_type_hints
+from typing import get_args, get_type_hints
 
 import pytest
 
@@ -15,9 +15,11 @@ from clashnet.decode import (
     DecodedHelloAck,
     DecodedPlay,
     DecodedPlayMessage,
+    DecodedServerMessage,
     DecodedStateMessage,
     DecodeError,
     PlayKind,
+    QueuedServerMessage,
     decode_error_message,
     decode_hello_ack,
     decode_play_message,
@@ -92,6 +94,15 @@ def test_decode_error_is_value_error_with_path_and_message() -> None:
 
 def test_play_kind_aliases_action_type() -> None:
     assert PlayKind.__value__ is ActionType
+
+
+def test_queued_alias_excludes_hello_ack() -> None:
+    assert QueuedServerMessage is not DecodedServerMessage
+    queued = get_args(QueuedServerMessage.__value__)
+    decoded = get_args(DecodedServerMessage.__value__)
+    assert DecodedHelloAck in decoded
+    assert DecodedHelloAck not in queued
+    assert set(queued) == set(decoded) - {DecodedHelloAck}
 
 
 def test_typed_dict_shapes_match_the_design() -> None:

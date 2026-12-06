@@ -6,15 +6,19 @@ when a connection is opened, so ``import clashnet`` never pulls in a transport.
 
 Every inbound message is decoded by :func:`clashnet.decode.decode_server_message` before
 it reaches a queue, so callers only ever see structurally validated, typed messages.
-Malformed input is dropped and counted by :attr:`Client.dropped`; message types this
-client does not know are ignored and counted by :attr:`Client.unknown_types`. An invalid
-``hello_ack`` is fatal: :meth:`Client.connect` raises :class:`InvalidAckError` instead of
-timing out.
+Malformed input is dropped and counted by :attr:`Client.dropped`, with the latest static
+path/reason in :attr:`Client.last_drop_reason`; message types this client does not know
+are ignored and counted by :attr:`Client.unknown_types`. An invalid ``hello_ack`` is
+fatal: :meth:`Client.connect` raises :class:`InvalidAckError` instead of timing out.
+
+Decoded messages alias the freshly parsed payload dict; ``_handle`` discards that payload
+immediately, so no defensive copy is needed.
 
 The client is synchronous and built for a game loop:
 
 - ``send_frame()`` is non-blocking; frames go into a small bounded queue.
-- ``poll()`` / ``drain()`` return decoded server messages without blocking.
+- ``poll()`` / ``drain()`` return decoded server messages (``QueuedServerMessage``,
+  never ``hello_ack``) without blocking.
 - ``request()`` / ``infer()`` / ``decide()`` are blocking conveniences for scripts/tests.
 - A single worker thread owns the connection, hello handshake, sends, and receives.
 - Reconnects with backoff and re-sends ``hello``.
@@ -24,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import itertools
 import json
 import threading
@@ -36,9 +41,9 @@ from typing import Literal, Protocol, TypedDict, Unpack
 from .decode import (
     SERVER_MESSAGE_TYPES,
     DecodedPlayMessage,
-    DecodedServerMessage,
     DecodedStateMessage,
     DecodeError,
+    QueuedServerMessage,
     decode_server_message,
 )
 from .types import (
@@ -252,7 +257,7 @@ class Client:
         self._stop = threading.Event()
         self._cv = threading.Condition()
         self._tx: deque[ClientMessage] = deque(maxlen=2)
-        self._rx: deque[DecodedServerMessage] = deque(maxlen=64)
+        self._rx: deque[QueuedServerMessage] = deque(maxlen=64)
         self._thread: threading.Thread | None = None
         self._conn: _Connection | None = None
         self._capabilities: Capabilities | None = None
@@ -261,6 +266,7 @@ class Client:
         self._seq = itertools.count(1)
         self._dropped = 0
         self._unknown_types = 0
+        self._last_drop_reason: str | None = None
 
     def __enter__(self) -> Client:
         if not self.connected:
@@ -272,8 +278,13 @@ class Client:
 
     @property
     def capabilities(self) -> Capabilities | None:
-        """Capabilities from the latest valid ``hello_ack``."""
-        return self._capabilities
+        """Capabilities from the latest valid ``hello_ack``.
+
+        Returns a deep copy: mutating the result cannot corrupt the client's cached
+        capabilities.
+        """
+        capabilities = self._capabilities
+        return None if capabilities is None else copy.deepcopy(capabilities)
 
     @property
     def connected(self) -> bool:
@@ -305,6 +316,18 @@ class Client:
             return self._unknown_types
 
     @property
+    def last_drop_reason(self) -> str | None:
+        """Static path/reason for the most recent :attr:`dropped` message, if any.
+
+        The value is a ``DecodeError`` path plus its static reason (for example
+        ``"play.play.xy_px[0]: number is too large to represent as a float"``) or a
+        fixed string for unparseable JSON. It never contains a value from the payload,
+        so it is safe to log. Unknown message types do not update it.
+        """
+        with self._cv:
+            return self._last_drop_reason
+
+    @property
     def pending(self) -> int:
         """Number of queued decoded server messages."""
         with self._cv:
@@ -334,7 +357,7 @@ class Client:
                     break
                 self._cv.wait(remaining)
             if self._capabilities is not None:
-                return self._capabilities
+                return copy.deepcopy(self._capabilities)
 
         self.close()
         if fatal is not None:
@@ -393,7 +416,7 @@ class Client:
             self._tx.append(message)
             self._cv.notify_all()
 
-    def poll(self, timeout: float = 0.0) -> DecodedServerMessage | None:
+    def poll(self, timeout: float = 0.0) -> QueuedServerMessage | None:
         """Return the newest queued decoded message, discarding older ones."""
         deadline = time.monotonic() + max(timeout, 0.0)
         with self._cv:
@@ -406,7 +429,7 @@ class Client:
             self._rx.clear()
             return newest
 
-    def drain(self) -> list[DecodedServerMessage]:
+    def drain(self) -> list[QueuedServerMessage]:
         """Return and clear all queued decoded messages in arrival order."""
         with self._cv:
             messages = list(self._rx)
@@ -423,7 +446,7 @@ class Client:
         want: Sequence[Literal["state", "play"]] = ("state",),
         timeout: float | None = None,
         **kwargs: Unpack[_SendFrameOptions],
-    ) -> DecodedServerMessage:
+    ) -> QueuedServerMessage:
         """Send one frame and wait for the matching decoded response."""
         if not self.connected:
             self.connect()
@@ -445,7 +468,12 @@ class Client:
         timeout: float | None = None,
         **kwargs: Unpack[_SendFrameOptions],
     ) -> DecodedStateMessage:
-        """Blocking convenience: one frame in, one decoded ``state`` message out."""
+        """Blocking convenience: one frame in, one decoded ``state`` message out.
+
+        The ``state`` payload is structurally decoded, not schema-validated: the client
+        cannot promise a typed ``State``. Call ``clashnet.validate.validate_state`` (the
+        ``[validate]`` extra) when the state schema matters.
+        """
         result = self.request(
             image,
             w=w,
@@ -483,7 +511,7 @@ class Client:
             raise ClientError(f"expected play message, got {result['type']!r}")
         return result
 
-    def _wait_for(self, seq: int, types: set[str], timeout: float) -> DecodedServerMessage:
+    def _wait_for(self, seq: int, types: set[str], timeout: float) -> QueuedServerMessage:
         deadline = time.monotonic() + max(timeout, 0.0)
         with self._cv:
             while True:
@@ -604,13 +632,13 @@ class Client:
         try:
             payload: object = json.loads(raw)
         except (TypeError, ValueError):
-            self._record_drop()
+            self._record_drop("message: invalid JSON")
             return
         try:
             message = decode_server_message(payload)
         except Exception:
             # No decoder bug may escape into the transport loop and recycle the socket.
-            self._record_drop()
+            self._record_drop("message: decoder failure")
             return
         if message is None:
             self._handle_undecodable(payload)
@@ -628,16 +656,18 @@ class Client:
     def _handle_undecodable(self, payload: object) -> None:
         kind = _payload_type(payload)
         if kind == "hello_ack":
-            self._record_drop()
-            raise InvalidAckError(_ack_validation_detail(payload))
+            reason = _strict_drop_reason(payload)
+            self._record_drop(reason)
+            raise InvalidAckError(reason)
         if kind is not None and kind not in SERVER_MESSAGE_TYPES:
             self._record_unknown_type()
             return
-        self._record_drop()
+        self._record_drop(_strict_drop_reason(payload))
 
-    def _record_drop(self) -> None:
+    def _record_drop(self, reason: str) -> None:
         with self._cv:
             self._dropped += 1
+            self._last_drop_reason = reason
 
     def _record_unknown_type(self) -> None:
         with self._cv:
@@ -651,14 +681,15 @@ def _payload_type(payload: object) -> str | None:
     return kind if isinstance(kind, str) else None
 
 
-def _ack_validation_detail(payload: object) -> str:
+def _strict_drop_reason(payload: object) -> str:
+    """Path + static reason from a strict re-decode; never includes payload values."""
     try:
         decode_server_message(payload, strict=True)
     except DecodeError as error:
-        return f"invalid hello_ack ({error.path}: {error.message})"
+        return f"{error.path}: {error.message}"
     except Exception:
-        return "invalid hello_ack"
-    return "invalid hello_ack"
+        return "message: failed to decode"
+    return "message: failed to decode"
 
 
 def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:

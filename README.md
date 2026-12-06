@@ -89,7 +89,9 @@ Decoded shapes:
   `seq`.
 - `DecodedStateMessage` — `type`, `seq`, `state` as `Mapping[str, object]`, optional
   `timings`; run `validate_state` when you need the state schema.
-- `DecodedHelloAck` — `type`, validated `capabilities`.
+- `DecodedHelloAck` — `type`, validated `capabilities`. `decode_server_message` can
+  return it, but the client handshake consumes it; queued streaming messages use the
+  narrower `QueuedServerMessage` alias (the same union without the ack).
 
 `DecodedPlay` always carries `type`; the rest (`slot`, `card`, coordinates, `game_s`,
 `source`, `model`) are optional. Coordinate pairs normalize to `tuple[float, float]`;
@@ -130,8 +132,9 @@ client.send_frame(jpeg_bytes, w=419, h=633, seq=1, want=("state", "play"))
 message = client.poll(timeout=0.5)  # DecodedServerMessage | None
 client.close()
 
-print(client.dropped)        # malformed inbound messages (never queued)
-print(client.unknown_types)  # forward-compatible message types we do not know
+print(client.dropped)          # malformed inbound messages (never queued)
+print(client.unknown_types)    # forward-compatible message types we do not know
+print(client.last_drop_reason)  # static path/reason for the latest drop (no payload data)
 
 # one-shot helpers
 from clashnet.client import decide, infer
@@ -144,8 +147,15 @@ state = infer("wss://example/ws", jpeg_bytes, w=419, h=633)
 `headers` must map `str` keys to `str` values (otherwise `ValueError`).
 Malformed inbound messages are dropped and counted by `dropped`; message types this
 client does not know are counted separately by `unknown_types`. Neither ever appears in
-`poll()` / `drain()` / `request()`. An invalid `hello_ack` is fatal: `connect()` raises
+`poll()` / `drain()` / `request()`. `last_drop_reason` reports the latest drop as a static
+`DecodeError` path/reason (or `"message: invalid JSON"`), never with payload values, so it
+is safe to log. An invalid `hello_ack` is fatal: `connect()` raises
 `clashnet.client.InvalidAckError` (with the failing path) instead of timing out.
+
+`client.capabilities` and `connect()` return a deep copy, so mutating them cannot corrupt
+the client. `infer()` returns a structurally decoded state envelope, not a schema-validated
+`State`; call `clashnet.validate.validate_state` (the `[validate]` extra) when the state
+schema matters.
 
 ## Layout
 

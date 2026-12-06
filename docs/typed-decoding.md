@@ -47,6 +47,9 @@ class DecodedHelloAck(TypedDict):               # type: "hello_ack"; capabilitie
 type DecodedServerMessage = (
     DecodedPlayMessage | DecodedErrorMessage | DecodedStateMessage | DecodedHelloAck
 )
+type QueuedServerMessage = (
+    DecodedPlayMessage | DecodedErrorMessage | DecodedStateMessage
+)                                       # DecodedServerMessage without the consumed hello_ack
 
 SERVER_MESSAGE_TYPES: frozenset[str]            # the known `type` values
 
@@ -130,11 +133,17 @@ documented public surface.
 - `_handle()` decodes: `payload: object = json.loads(raw)` → `decode_server_message(payload)`.
   The decode call is defensive (any decoder exception is a counted drop), so a bad message
   can never reach the transport loop and trigger a reconnect cycle.
-- Queue, `poll()`, `drain()`, `request()` carry `DecodedServerMessage`; `infer()` returns
-  `DecodedStateMessage`, `decide()` returns `DecodedPlayMessage`; `connect()` returns
-  validated `Capabilities`. No `cast` at the boundary.
+- Queue, `poll()`, `drain()`, `request()` carry `QueuedServerMessage` —
+  `DecodedServerMessage` without `DecodedHelloAck`, because the handshake consumes acks
+  and never queues them. `infer()` returns `DecodedStateMessage`, `decide()` returns
+  `DecodedPlayMessage`; `connect()` returns validated `Capabilities`. No `cast` at the
+  boundary.
 - New `Client.dropped: int` — count of genuinely malformed inbound messages (bad JSON,
   non-object, known type with an invalid body).
+- New `Client.last_drop_reason: str | None` — the most recent drop's static
+  `DecodeError` path and reason (or `"message: invalid JSON"` / `"message: must be a JSON
+  object"`). It contains no payload values, so it is safe to log. Unknown types do not
+  update it.
 - New `Client.unknown_types: int` — count of messages whose `type` is not a known CNP
   server type. These are forward-compatible extensions, not garbage, so they are not
   counted as drops.
@@ -146,6 +155,13 @@ documented public surface.
   `_open()` passes `additional_headers`; `_send()` merges `hello_metadata` into `hello`
   without overwriting `v`, `type`, `session_id`, or `client`, and sets
   `client.model_version`. This lets consumers stop subclassing `_open`/`_send`.
+- `Client.capabilities` (and `connect()`) return a deep copy of the cached capabilities;
+  mutating the result cannot corrupt the client.
+- Decoded messages alias the freshly parsed dict. `_handle` discards that payload right
+  after enqueueing, so there is no shared mutable state and no defensive copy is needed.
+- `infer()` returns a structurally decoded state payload, **not** a schema-validated
+  `State`. Consumers that need the typed state call `clashnet.validate.validate_state`
+  (the `[validate]` extra).
 
 ## Compatibility
 
