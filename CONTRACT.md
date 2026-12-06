@@ -142,8 +142,12 @@ authoritative for deployability; clients SHOULD still re-check before clicking.
 ### 4.4 Typed decoding (`0.3.0`)
 
 `clashnet.decode` is the wire boundary. It accepts the untrusted result of `json.loads`
-(a Python `object`) and returns validated, normalized values. Narrowing is `isinstance`
-only: no `Any` and no unvalidated `cast` leaves the boundary.
+(a Python `object`) and returns structurally validated, normalized values. Narrowing is
+`isinstance` only: no `Any` and no unvalidated `cast` leaves the boundary. Decoding is
+**not** JSON-Schema validation: tolerance is deliberate, and payloads that
+`clashnet.validate` rejects (missing `v`, bool `playable`, out-of-range slots, partial
+deploy actions, ...) still decode. The full list is pinned in
+[`docs/typed-decoding.md`](docs/typed-decoding.md#divergence-from-clashnetvalidate).
 
 - `decode_server_message(raw, strict=False)` dispatches on `type` and returns a
   `DecodedPlayMessage`, `DecodedErrorMessage`, `DecodedStateMessage`, `DecodedHelloAck`,
@@ -155,10 +159,16 @@ only: no `Any` and no unvalidated `cast` leaves the boundary.
   `"hello_ack.capabilities"`.
 - `play: null` is a valid message with `play: None` (§4.2). A `play` that is present but
   not an object, or that has an unknown `type`, drops the message.
-- Numbers exclude booleans and non-finite values (`NaN`, `±inf`). `xy_px`/`xy_norm`
-  normalize to `tuple[float, float]`. `playable` normalizes to a bool mask or a list of
-  unique slot indices in `0..3`. An optional field that fails normalization is omitted,
-  not fatal.
+- Numbers exclude booleans and non-finite values (`NaN`, `±inf`). An integer too large
+  for `float` (for example `10**400`) makes the containing message malformed rather than
+  raising `OverflowError`. `xy_px`/`xy_norm` normalize to `tuple[float, float]`.
+- `playable` normalizes to a canonical four-bool tuple: an exactly-four-boolean mask is
+  accepted as-is, and a list of unique slot indices in `0..3` is expanded (`[]` becomes
+  all `False`). Any other length or shape omits the field; a truncated mask is never
+  treated as authoritative.
+- `play` and `state` envelopes preserve an envelope-level `model` (tolerant
+  `id`/`name`/`version`) and `timings` object when present. A play-object `model` and the
+  envelope `model` are independent; they are not merged.
 - `hello_ack.capabilities` is validated; `vision`, `play`, `actions`, and
   `state_schema` are required, while `frame`, `max_hz`, `models`, and `retention` are
   preserved when valid. The decoded `state` payload stays `Mapping[str, object]`; use
@@ -166,10 +176,16 @@ only: no `Any` and no unvalidated `cast` leaves the boundary.
 - `clashnet.client` decodes every inbound message before queueing it. `poll()`,
   `drain()`, and `request()` return decoded messages; `infer()` returns a
   `DecodedStateMessage`, `decide()` a `DecodedPlayMessage`, and `connect()` validated
-  `Capabilities`. Undecodable messages never reach a queue; they are counted by
-  `Client.dropped`.
+  `Capabilities`. Malformed messages never reach a queue and are counted by
+  `Client.dropped`; unknown message types are counted separately by
+  `Client.unknown_types`.
+- An invalid `hello_ack` is fatal at the client boundary: `connect()` raises
+  `InvalidAckError` (a `ClientError`) with the failing path instead of timing out or
+  accepting unvalidated capabilities.
 
-This changes Python return types only. The wire format is unchanged.
+The wire format is unchanged. Python consumers see validated decoded messages instead of
+raw dicts, and the handshake is now validated, so this is a Python API change, not a wire
+change.
 
 ## 5. Consent and retention
 

@@ -58,9 +58,9 @@ clashnet-conformance --json
 
 ## Typed decoding
 
-`clashnet.decode` turns the untrusted result of `json.loads` into validated messages.
-It is the boundary the client uses; consumers can use it directly for messages they
-receive elsewhere.
+`clashnet.decode` turns the untrusted result of `json.loads` into structurally validated
+messages. It is the boundary the client uses; consumers can use it directly for messages
+they receive elsewhere.
 
 ```python
 import json
@@ -72,7 +72,7 @@ if message is None:
     ...  # unknown type or malformed body: drop the frame
 elif message["type"] == "play":
     play = message["play"]  # DecodedPlay | None
-    mask = message.get("playable")  # list[bool] | list[int] | absent
+    mask = message.get("playable")  # tuple[bool, bool, bool, bool] | absent
 
 # strict mode raises with a precise path ("play.seq", "hello_ack.capabilities", ...)
 try:
@@ -84,16 +84,24 @@ except DecodeError as error:
 Decoded shapes:
 
 - `DecodedPlayMessage` — `type`, `seq`, `play` (`DecodedPlay | None`), optional
-  `playable`.
+  `playable`, envelope `model`, and `timings`.
 - `DecodedErrorMessage` — `type`, `error` (`code`/`message` when present), optional
   `seq`.
-- `DecodedStateMessage` — `type`, `seq`, `state` as `Mapping[str, object]`; run
-  `validate_state` when you need the state schema.
+- `DecodedStateMessage` — `type`, `seq`, `state` as `Mapping[str, object]`, optional
+  `timings`; run `validate_state` when you need the state schema.
 - `DecodedHelloAck` — `type`, validated `capabilities`.
 
-Coordinate pairs normalize to `tuple[float, float]`; booleans, `NaN`, and infinities are
-never numbers; `playable` is a bool mask or unique slot indices in `0..3`. Invalid
-optional fields are omitted rather than failing the message.
+`DecodedPlay` always carries `type`; the rest (`slot`, `card`, coordinates, `game_s`,
+`source`, `model`) are optional. Coordinate pairs normalize to `tuple[float, float]`;
+booleans, `NaN`, and infinities are never numbers; an integer too large for `float` makes
+the message malformed instead of raising `OverflowError`. `playable` is canonicalized to a
+four-bool tuple (`[0, 2]` → `(True, False, True, False)`); a bool mask of any other length
+is rejected. Other invalid optional fields are omitted rather than failing the message.
+
+Decoding is structural, not JSON-Schema validation: it deliberately tolerates payloads
+`clashnet.validate` rejects (missing `v`, bool `playable`, out-of-range slots, partial
+deploy actions, ...). See the divergence table in
+[docs/typed-decoding.md](docs/typed-decoding.md#divergence-from-clashnetvalidate).
 
 ## Client
 
@@ -122,7 +130,8 @@ client.send_frame(jpeg_bytes, w=419, h=633, seq=1, want=("state", "play"))
 message = client.poll(timeout=0.5)  # DecodedServerMessage | None
 client.close()
 
-print(client.dropped)  # inbound messages rejected by the decoder
+print(client.dropped)        # malformed inbound messages (never queued)
+print(client.unknown_types)  # forward-compatible message types we do not know
 
 # one-shot helpers
 from clashnet.client import decide, infer
@@ -133,8 +142,10 @@ state = infer("wss://example/ws", jpeg_bytes, w=419, h=633)
 
 `hello_metadata` never overwrites `v`, `type`, `session_id`, or `client`.
 `headers` must map `str` keys to `str` values (otherwise `ValueError`).
-Undecodable inbound messages are dropped and counted by `dropped`; they never appear in
-`poll()` / `drain()` / `request()`.
+Malformed inbound messages are dropped and counted by `dropped`; message types this
+client does not know are counted separately by `unknown_types`. Neither ever appears in
+`poll()` / `drain()` / `request()`. An invalid `hello_ack` is fatal: `connect()` raises
+`clashnet.client.InvalidAckError` (with the failing path) instead of timing out.
 
 ## Layout
 
@@ -160,8 +171,9 @@ tests/                       schema + fixture + client tests
 - Additive changes within a minor; breaking changes bump the major.
 - Servers fill defaults; clients must tolerate missing optional fields.
 - `0.3.0` changes the Python return types of `clashnet.client` (decoded messages,
-  `state` as `Mapping[str, object]`, `play` possibly `None`). The wire format and the
-  `clashnet` type names are unchanged.
+  `state` as `Mapping[str, object]`, `play` possibly `None`, `playable` as a four-bool
+  tuple) and validates the handshake: an invalid `hello_ack` raises `InvalidAckError`.
+  The wire format and the `clashnet` type names are unchanged.
 
 ## License
 
