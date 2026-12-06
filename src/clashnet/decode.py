@@ -162,14 +162,22 @@ def _as_bool(value: object) -> bool | None:
 
 
 def _as_action_type(value: object) -> ActionType | None:
-    if value == "deploy" or value == "none" or value == "ability":
-        return value
+    if value == "deploy":
+        return "deploy"
+    if value == "none":
+        return "none"
+    if value == "ability":
+        return "ability"
     return None
 
 
 def _as_image_format(value: object) -> ImageFormat | None:
-    if value == "jpeg" or value == "webp" or value == "png":
-        return value
+    if value == "jpeg":
+        return "jpeg"
+    if value == "webp":
+        return "webp"
+    if value == "png":
+        return "png"
     return None
 
 

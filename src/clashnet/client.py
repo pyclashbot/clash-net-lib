@@ -117,6 +117,25 @@ class _ClientOptions(TypedDict, total=False):
     model_version: str | None
 
 
+class _ClientHelperOptions(TypedDict, total=False):
+    """``Client`` options for helpers that pass ``consent_training`` explicitly.
+
+    TypedDict inheritance cannot remove keys, so this repeats ``_ClientOptions``
+    without ``consent_training`` to avoid a duplicate-keyword overlap under ``Unpack``.
+    """
+
+    session_id: str | None
+    client_name: str
+    client_version: str
+    connect_timeout: float
+    request_timeout: float
+    max_frame_bytes: int
+    reconnect: bool
+    headers: Mapping[str, str] | None
+    hello_metadata: Mapping[str, object] | None
+    model_version: str | None
+
+
 def build_hello(
     *,
     session_id: str,
@@ -614,7 +633,7 @@ def infer(
     frame_ts: int | None = None,
     fight_id: str | None = None,
     consent_training: bool | None = None,
-    **client_kwargs: Unpack[_ClientOptions],
+    **client_kwargs: Unpack[_ClientHelperOptions],
 ) -> DecodedStateMessage:
     """One-shot convenience: connect, send one frame, return the decoded ``state``."""
     with connect(url, consent_training=consent_training, **client_kwargs) as client:
@@ -642,7 +661,7 @@ def decide(
     frame_ts: int | None = None,
     fight_id: str | None = None,
     consent_training: bool | None = None,
-    **client_kwargs: Unpack[_ClientOptions],
+    **client_kwargs: Unpack[_ClientHelperOptions],
 ) -> DecodedPlayMessage:
     """One-shot convenience: connect, send one frame, return the decoded ``play``."""
     with connect(url, consent_training=consent_training, **client_kwargs) as client:

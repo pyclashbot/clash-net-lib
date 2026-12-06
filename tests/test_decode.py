@@ -158,6 +158,7 @@ def test_play_null_is_a_valid_message() -> None:
     message = decode_server_message(raw)
     assert message == {"type": "play", "seq": 5, "play": None}
     assert message is not None
+    assert message["type"] == "play"
     assert message["play"] is None
     assert decode_server_message(raw, strict=True) == message
 
@@ -646,6 +647,7 @@ def test_strict_mode_raises_with_a_precise_path(raw: object, path: str) -> None:
 def test_decoded_values_have_concrete_builtin_types() -> None:
     message = decode_server_message(FULL_PLAY)
     assert message is not None
+    assert message["type"] == "play"
     assert type(message) is dict
     assert type(message["type"]) is str
     assert type(message["seq"]) is int

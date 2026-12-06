@@ -7,8 +7,9 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from typing import cast
 
 import pytest
 from websockets.sync.server import ServerConnection, serve
@@ -28,7 +29,7 @@ from clashnet.client import (
 from clashnet.decode import DecodedServerMessage
 from clashnet.validate import validate_envelope
 
-CAPABILITIES = {
+CAPABILITIES: dict[str, object] = {
     "vision": True,
     "play": True,
     "actions": ["deploy", "none", "ability"],
@@ -36,9 +37,9 @@ CAPABILITIES = {
     "retention": {"requires_consent": True},
 }
 
-HELLO_ACK = {"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}
+HELLO_ACK: dict[str, object] = {"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}
 
-PLAY = {
+PLAY: dict[str, object] = {
     "type": "deploy",
     "slot": 0,
     "xy_norm": [0.5, 0.5],
@@ -47,7 +48,7 @@ PLAY = {
     "source": "test",
 }
 
-STATE = {
+STATE: dict[str, object] = {
     "schema_version": "1.2",
     "in_fight": True,
     "image_size": [419, 633],
@@ -291,7 +292,11 @@ def test_client_fragmented_frame() -> None:
         with Client(url, max_frame_bytes=30_000) as client:
             client.decide(b"x" * 40_000, w=419, h=633)
         frame = [item for item in received if item["type"] == "frame"][-1]
-        assert len(frame["image"]["b64"]) > 50_000
+        image = frame["image"]
+        assert isinstance(image, dict)
+        b64 = image.get("b64")
+        assert isinstance(b64, str)
+        assert len(b64) > 50_000
 
 
 def test_client_server_error() -> None:
@@ -468,6 +473,6 @@ def test_client_hello_metadata_and_model_version(monkeypatch: pytest.MonkeyPatch
 
 def test_invalid_headers_are_rejected() -> None:
     with pytest.raises(ValueError):
-        Client("ws://fake", headers={"X-Token": 1})  # type: ignore[dict-item]
+        Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": 1}))
     with pytest.raises(ValueError):
-        Client("ws://fake", headers={"X-Token": None})  # type: ignore[dict-item]
+        Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": None}))
