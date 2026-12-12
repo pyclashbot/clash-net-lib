@@ -4,10 +4,21 @@ The core ``clashnet`` package is shape-only. This module is the optional referen
 transport: install ``clash-net-lib[client]`` to use it. It requires ``websockets`` only
 when a connection is opened, so ``import clashnet`` never pulls in a transport.
 
+Every inbound message is decoded by :func:`clashnet.decode.decode_server_message` before
+it reaches a queue, so callers only ever see structurally validated, typed messages.
+Malformed input is dropped and counted by :attr:`Client.dropped`, with the latest static
+path/reason in :attr:`Client.last_drop_reason`; message types this client does not know
+are ignored and counted by :attr:`Client.unknown_types`. An invalid ``hello_ack`` is
+fatal: :meth:`Client.connect` raises :class:`InvalidAckError` instead of timing out.
+
+Decoded messages alias the freshly parsed payload dict; ``_handle`` discards that payload
+immediately, so no defensive copy is needed.
+
 The client is synchronous and built for a game loop:
 
 - ``send_frame()`` is non-blocking; frames go into a small bounded queue.
-- ``poll()`` / ``drain()`` return server messages without blocking.
+- ``poll()`` / ``drain()`` return decoded server messages (``QueuedServerMessage``,
+  never ``hello_ack``) without blocking.
 - ``request()`` / ``infer()`` / ``decide()`` are blocking conveniences for scripts/tests.
 - A single worker thread owns the connection, hello handshake, sends, and receives.
 - Reconnects with backoff and re-sends ``hello``.
@@ -17,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import itertools
 import json
 import threading
@@ -24,16 +36,22 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, cast
+from typing import Literal, Protocol, TypedDict, Unpack
 
+from .decode import (
+    SERVER_MESSAGE_TYPES,
+    DecodedPlayMessage,
+    DecodedStateMessage,
+    DecodeError,
+    QueuedServerMessage,
+    decode_server_message,
+)
 from .types import (
     Capabilities,
+    ClientMessage,
     FrameMessage,
     HelloMessage,
     ImageFormat,
-    PlayMessage,
-    ServerMessage,
-    StateMessage,
 )
 from .version import CONTRACT_VERSION, PROTOCOL_VERSION
 
@@ -42,6 +60,7 @@ __all__ = [
     "ClientError",
     "ClientNotConnected",
     "ClientTimeout",
+    "InvalidAckError",
     "ServerError",
     "build_frame",
     "build_hello",
@@ -50,6 +69,8 @@ __all__ = [
     "decide",
     "infer",
 ]
+
+_RESERVED_HELLO_KEYS = frozenset(("v", "type", "session_id", "client"))
 
 
 class ClientError(RuntimeError):
@@ -71,6 +92,64 @@ class ServerError(ClientError):
         self.code = code
         self.message = message
         super().__init__(f"{code}: {message}")
+
+
+class InvalidAckError(ClientError):
+    """Raised when the server's ``hello_ack`` fails capability validation."""
+
+
+class _Connection(Protocol):
+    """The subset of the ``websockets`` connection API the worker uses."""
+
+    def send(self, message: str | list[str]) -> None: ...
+
+    def recv(self, timeout: float | None = None) -> str | bytes: ...
+
+    def close(self) -> None: ...
+
+
+class _SendFrameOptions(TypedDict, total=False):
+    """Optional ``send_frame()`` arguments forwarded through ``request()``."""
+
+    image_format: ImageFormat
+    frame_ts: int | None
+    fight_id: str | None
+    consent_training: bool | None
+
+
+class _ClientOptions(TypedDict, total=False):
+    """Optional ``Client`` constructor arguments forwarded by module helpers."""
+
+    session_id: str | None
+    consent_training: bool | None
+    client_name: str
+    client_version: str
+    connect_timeout: float
+    request_timeout: float
+    max_frame_bytes: int
+    reconnect: bool
+    headers: Mapping[str, str] | None
+    hello_metadata: Mapping[str, object] | None
+    model_version: str | None
+
+
+class _ClientHelperOptions(TypedDict, total=False):
+    """``Client`` options for helpers that pass ``consent_training`` explicitly.
+
+    TypedDict inheritance cannot remove keys, so this repeats ``_ClientOptions``
+    without ``consent_training`` to avoid a duplicate-keyword overlap under ``Unpack``.
+    """
+
+    session_id: str | None
+    client_name: str
+    client_version: str
+    connect_timeout: float
+    request_timeout: float
+    max_frame_bytes: int
+    reconnect: bool
+    headers: Mapping[str, str] | None
+    hello_metadata: Mapping[str, object] | None
+    model_version: str | None
 
 
 def build_hello(
@@ -154,6 +233,9 @@ class Client:
         request_timeout: float = 10.0,
         max_frame_bytes: int = 30_000,
         reconnect: bool = True,
+        headers: Mapping[str, str] | None = None,
+        hello_metadata: Mapping[str, object] | None = None,
+        model_version: str | None = None,
     ) -> None:
         if not url:
             raise ValueError("url is required")
@@ -168,17 +250,23 @@ class Client:
         self.request_timeout = request_timeout
         self.max_frame_bytes = max_frame_bytes
         self.reconnect = reconnect
+        self.headers = _validate_headers(headers)
+        self.hello_metadata: dict[str, object] = dict(hello_metadata or {})
+        self.model_version = model_version
 
         self._stop = threading.Event()
         self._cv = threading.Condition()
-        self._tx: deque[Mapping[str, Any]] = deque(maxlen=2)
-        self._rx: deque[dict[str, Any]] = deque(maxlen=64)
+        self._tx: deque[ClientMessage] = deque(maxlen=2)
+        self._rx: deque[QueuedServerMessage] = deque(maxlen=64)
         self._thread: threading.Thread | None = None
-        self._conn: Any = None
+        self._conn: _Connection | None = None
         self._capabilities: Capabilities | None = None
         self._fatal: ClientError | None = None
         self._last_error: str | None = None
         self._seq = itertools.count(1)
+        self._dropped = 0
+        self._unknown_types = 0
+        self._last_drop_reason: str | None = None
 
     def __enter__(self) -> Client:
         if not self.connected:
@@ -190,8 +278,13 @@ class Client:
 
     @property
     def capabilities(self) -> Capabilities | None:
-        """Capabilities from the latest ``hello_ack``."""
-        return self._capabilities
+        """Capabilities from the latest valid ``hello_ack``.
+
+        Returns a deep copy: mutating the result cannot corrupt the client's cached
+        capabilities.
+        """
+        capabilities = self._capabilities
+        return None if capabilities is None else copy.deepcopy(capabilities)
 
     @property
     def connected(self) -> bool:
@@ -207,13 +300,41 @@ class Client:
         return self._last_error
 
     @property
+    def dropped(self) -> int:
+        """Number of inbound messages that were malformed and rejected (never queued)."""
+        with self._cv:
+            return self._dropped
+
+    @property
+    def unknown_types(self) -> int:
+        """Number of inbound messages with a ``type`` this client does not know.
+
+        Unknown types are a forward-compatibility signal, not garbage: they are kept
+        separate from :attr:`dropped`.
+        """
+        with self._cv:
+            return self._unknown_types
+
+    @property
+    def last_drop_reason(self) -> str | None:
+        """Static path/reason for the most recent :attr:`dropped` message, if any.
+
+        The value is a ``DecodeError`` path plus its static reason (for example
+        ``"play.play.xy_px[0]: number is too large to represent as a float"``) or a
+        fixed string for unparseable JSON. It never contains a value from the payload,
+        so it is safe to log. Unknown message types do not update it.
+        """
+        with self._cv:
+            return self._last_drop_reason
+
+    @property
     def pending(self) -> int:
-        """Number of queued server messages."""
+        """Number of queued decoded server messages."""
         with self._cv:
             return len(self._rx)
 
     def connect(self) -> Capabilities:
-        """Open the socket and wait for ``hello_ack``."""
+        """Open the socket and wait for a valid ``hello_ack``."""
         if self._thread is not None and self._thread.is_alive():
             raise ClientError("client is already connected")
         self._stop.clear()
@@ -236,7 +357,7 @@ class Client:
                     break
                 self._cv.wait(remaining)
             if self._capabilities is not None:
-                return self._capabilities
+                return copy.deepcopy(self._capabilities)
 
         self.close()
         if fatal is not None:
@@ -295,8 +416,8 @@ class Client:
             self._tx.append(message)
             self._cv.notify_all()
 
-    def poll(self, timeout: float = 0.0) -> ServerMessage | None:
-        """Return the newest queued server message, discarding older ones."""
+    def poll(self, timeout: float = 0.0) -> QueuedServerMessage | None:
+        """Return the newest queued decoded message, discarding older ones."""
         deadline = time.monotonic() + max(timeout, 0.0)
         with self._cv:
             while not self._rx:
@@ -306,14 +427,14 @@ class Client:
                 self._cv.wait(remaining)
             newest = self._rx.pop()
             self._rx.clear()
-            return cast(ServerMessage, newest)
+            return newest
 
-    def drain(self) -> list[ServerMessage]:
-        """Return and clear all queued server messages in arrival order."""
+    def drain(self) -> list[QueuedServerMessage]:
+        """Return and clear all queued decoded messages in arrival order."""
         with self._cv:
             messages = list(self._rx)
             self._rx.clear()
-            return cast(list[ServerMessage], messages)
+            return messages
 
     def request(
         self,
@@ -324,9 +445,9 @@ class Client:
         seq: int | None = None,
         want: Sequence[Literal["state", "play"]] = ("state",),
         timeout: float | None = None,
-        **kwargs: Any,
-    ) -> ServerMessage:
-        """Send one frame and wait for the matching response."""
+        **kwargs: Unpack[_SendFrameOptions],
+    ) -> QueuedServerMessage:
+        """Send one frame and wait for the matching decoded response."""
         if not self.connected:
             self.connect()
         request_seq = next(self._seq) if seq is None else int(seq)
@@ -345,9 +466,14 @@ class Client:
         h: int,
         seq: int | None = None,
         timeout: float | None = None,
-        **kwargs: Any,
-    ) -> StateMessage:
-        """Blocking convenience: one frame in, one ``state`` message out."""
+        **kwargs: Unpack[_SendFrameOptions],
+    ) -> DecodedStateMessage:
+        """Blocking convenience: one frame in, one decoded ``state`` message out.
+
+        The ``state`` payload is structurally decoded, not schema-validated: the client
+        cannot promise a typed ``State``. Call ``clashnet.validate.validate_state`` (the
+        ``[validate]`` extra) when the state schema matters.
+        """
         result = self.request(
             image,
             w=w,
@@ -357,7 +483,9 @@ class Client:
             timeout=timeout,
             **kwargs,
         )
-        return cast(StateMessage, result)
+        if result["type"] != "state":
+            raise ClientError(f"expected state message, got {result['type']!r}")
+        return result
 
     def decide(
         self,
@@ -367,9 +495,9 @@ class Client:
         h: int,
         seq: int | None = None,
         timeout: float | None = None,
-        **kwargs: Any,
-    ) -> PlayMessage:
-        """Blocking convenience: one frame in, one ``play`` message out."""
+        **kwargs: Unpack[_SendFrameOptions],
+    ) -> DecodedPlayMessage:
+        """Blocking convenience: one frame in, one decoded ``play`` message out."""
         result = self.request(
             image,
             w=w,
@@ -379,31 +507,30 @@ class Client:
             timeout=timeout,
             **kwargs,
         )
-        return cast(PlayMessage, result)
+        if result["type"] != "play":
+            raise ClientError(f"expected play message, got {result['type']!r}")
+        return result
 
-    def _wait_for(self, seq: int, types: set[str], timeout: float) -> ServerMessage:
+    def _wait_for(self, seq: int, types: set[str], timeout: float) -> QueuedServerMessage:
         deadline = time.monotonic() + max(timeout, 0.0)
         with self._cv:
             while True:
                 for index, message in enumerate(self._rx):
                     if message.get("seq") != seq:
                         continue
-                    kind = message.get("type")
-                    if kind == "error":
+                    if message["type"] == "error":
                         del self._rx[index]
-                        error = message.get("error") or {}
+                        error = message["error"]
                         raise ServerError(
-                            str(error.get("code", "error")),
-                            str(error.get("message", "")),
+                            error.get("code", "error"),
+                            error.get("message", ""),
                         )
-                    if kind in types:
+                    if message["type"] in types:
                         del self._rx[index]
-                        return cast(ServerMessage, message)
+                        return message
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise ClientTimeout(
-                        f"timed out waiting for {sorted(types)} seq={seq}"
-                    )
+                    raise ClientTimeout(f"timed out waiting for {sorted(types)} seq={seq}")
                 self._cv.wait(remaining)
 
     # ---- worker ---------------------------------------------------------
@@ -453,51 +580,130 @@ class Client:
                         connection.close()
                 self._conn = None
 
-    def _open(self) -> Any:
+    def _open(self) -> _Connection:
         try:
             from websockets.sync.client import connect
         except ImportError as exc:
             raise ClientError(
                 "install 'clash-net-lib[client]' for the WebSocket binding"
             ) from exc
+        if self.headers:
+            return connect(
+                self.url,
+                max_size=1 << 20,
+                open_timeout=self.connect_timeout,
+                additional_headers=dict(self.headers),
+            )
         return connect(
             self.url,
             max_size=1 << 20,
             open_timeout=self.connect_timeout,
         )
 
-    def _send(self, connection: Any, message: Mapping[str, Any]) -> None:
-        text = json.dumps(message, separators=(",", ":"), ensure_ascii=True)
+    def _send(self, connection: _Connection, message: ClientMessage) -> None:
+        payload = self._prepare(message)
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
         chunks = chunk_text(text, self.max_frame_bytes)
         if len(chunks) == 1:
             connection.send(text)
         else:
             connection.send(chunks)
 
-    def _pop_tx(self) -> Mapping[str, Any] | None:
+    def _prepare(self, message: ClientMessage) -> Mapping[str, object]:
+        if message["type"] != "hello":
+            return message
+        payload: dict[str, object] = {
+            key: value
+            for key, value in self.hello_metadata.items()
+            if key not in _RESERVED_HELLO_KEYS
+        }
+        payload.update(message)
+        if self.model_version is not None:
+            client = dict(message.get("client", {}))
+            client["model_version"] = self.model_version
+            payload["client"] = client
+        return payload
+
+    def _pop_tx(self) -> ClientMessage | None:
         with self._cv:
             return self._tx.popleft() if self._tx else None
 
     def _handle(self, raw: str | bytes) -> None:
         try:
-            message = json.loads(raw)
+            payload: object = json.loads(raw)
         except (TypeError, ValueError):
+            self._record_drop("message: invalid JSON")
             return
-        if not isinstance(message, dict):
+        try:
+            message = decode_server_message(payload)
+        except Exception:
+            # No decoder bug may escape into the transport loop and recycle the socket.
+            self._record_drop("message: decoder failure")
             return
-        if message.get("type") == "hello_ack":
-            capabilities = message.get("capabilities")
-            if isinstance(capabilities, dict):
-                with self._cv:
-                    self._capabilities = cast(Capabilities, capabilities)
-                    self._cv.notify_all()
+        if message is None:
+            self._handle_undecodable(payload)
+            return
+        if message["type"] == "hello_ack":
+            capabilities = message["capabilities"]
+            with self._cv:
+                self._capabilities = capabilities
+                self._cv.notify_all()
             return
         with self._cv:
             self._rx.append(message)
             self._cv.notify_all()
 
+    def _handle_undecodable(self, payload: object) -> None:
+        kind = _payload_type(payload)
+        if kind == "hello_ack":
+            reason = _strict_drop_reason(payload)
+            self._record_drop(reason)
+            raise InvalidAckError(reason)
+        if kind is not None and kind not in SERVER_MESSAGE_TYPES:
+            self._record_unknown_type()
+            return
+        self._record_drop(_strict_drop_reason(payload))
 
-def connect(url: str, **client_kwargs: Any) -> Client:
+    def _record_drop(self, reason: str) -> None:
+        with self._cv:
+            self._dropped += 1
+            self._last_drop_reason = reason
+
+    def _record_unknown_type(self) -> None:
+        with self._cv:
+            self._unknown_types += 1
+
+
+def _payload_type(payload: object) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    kind = payload.get("type")
+    return kind if isinstance(kind, str) else None
+
+
+def _strict_drop_reason(payload: object) -> str:
+    """Path + static reason from a strict re-decode; never includes payload values."""
+    try:
+        decode_server_message(payload, strict=True)
+    except DecodeError as error:
+        return f"{error.path}: {error.message}"
+    except Exception:
+        return "message: failed to decode"
+    return "message: failed to decode"
+
+
+def _validate_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    if headers is None:
+        return {}
+    validated: dict[str, str] = {}
+    for key, value in headers.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("headers must map str keys to str values")
+        validated[key] = value
+    return validated
+
+
+def connect(url: str, **client_kwargs: Unpack[_ClientOptions]) -> Client:
     """Create a client and complete the ``hello`` handshake."""
     client = Client(url, **client_kwargs)
     client.connect()
@@ -516,9 +722,9 @@ def infer(
     frame_ts: int | None = None,
     fight_id: str | None = None,
     consent_training: bool | None = None,
-    **client_kwargs: Any,
-) -> StateMessage:
-    """One-shot convenience: connect, send one frame, return the ``state`` message."""
+    **client_kwargs: Unpack[_ClientHelperOptions],
+) -> DecodedStateMessage:
+    """One-shot convenience: connect, send one frame, return the decoded ``state``."""
     with connect(url, consent_training=consent_training, **client_kwargs) as client:
         return client.infer(
             image,
@@ -544,9 +750,9 @@ def decide(
     frame_ts: int | None = None,
     fight_id: str | None = None,
     consent_training: bool | None = None,
-    **client_kwargs: Any,
-) -> PlayMessage:
-    """One-shot convenience: connect, send one frame, return the ``play`` message."""
+    **client_kwargs: Unpack[_ClientHelperOptions],
+) -> DecodedPlayMessage:
+    """One-shot convenience: connect, send one frame, return the decoded ``play``."""
     with connect(url, consent_training=consent_training, **client_kwargs) as client:
         return client.decide(
             image,

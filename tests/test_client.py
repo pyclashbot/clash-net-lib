@@ -6,17 +6,19 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections import deque
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import cast
 
 import pytest
-from websockets.sync.server import serve
+from websockets.sync.server import ServerConnection, serve
 
 from clashnet.client import (
     Client,
     ClientNotConnected,
     ClientTimeout,
+    InvalidAckError,
     ServerError,
     build_frame,
     build_hello,
@@ -25,9 +27,10 @@ from clashnet.client import (
     decide,
     infer,
 )
+from clashnet.decode import DecodedServerMessage
 from clashnet.validate import validate_envelope
 
-CAPABILITIES = {
+CAPABILITIES: dict[str, object] = {
     "vision": True,
     "play": True,
     "actions": ["deploy", "none", "ability"],
@@ -35,7 +38,9 @@ CAPABILITIES = {
     "retention": {"requires_consent": True},
 }
 
-PLAY = {
+HELLO_ACK: dict[str, object] = {"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}
+
+PLAY: dict[str, object] = {
     "type": "deploy",
     "slot": 0,
     "xy_norm": [0.5, 0.5],
@@ -44,7 +49,7 @@ PLAY = {
     "source": "test",
 }
 
-STATE = {
+STATE: dict[str, object] = {
     "schema_version": "1.2",
     "in_fight": True,
     "image_size": [419, 633],
@@ -60,17 +65,19 @@ STATE = {
     },
 }
 
+type ServerScript = Callable[[dict[str, object]], Sequence[dict[str, object] | str]]
 
-def responder(message: dict[str, Any]) -> list[dict[str, Any]]:
+
+def responder(message: dict[str, object]) -> list[dict[str, object] | str]:
     if message.get("type") == "hello":
-        return [{"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}]
+        return [HELLO_ACK]
     if message.get("type") != "frame":
         return []
-    responses = []
+    responses: list[dict[str, object] | str] = []
     want = message.get("want", [])
-    if "state" in want:
+    if isinstance(want, list) and "state" in want:
         responses.append({"v": "0.1", "type": "state", "seq": message["seq"], "state": STATE})
-    if "play" in want:
+    if isinstance(want, list) and "play" in want:
         responses.append(
             {
                 "v": "0.1",
@@ -85,17 +92,19 @@ def responder(message: dict[str, Any]) -> list[dict[str, Any]]:
 
 @contextmanager
 def serve_script(
-    script: Any = responder,
-) -> Generator[tuple[str, list[dict[str, Any]]], None, None]:
-    received: list[dict[str, Any]] = []
+    script: ServerScript = responder,
+) -> Generator[tuple[str, list[dict[str, object]]], None, None]:
+    received: list[dict[str, object]] = []
 
-    def handler(connection: Any) -> None:
+    def handler(connection: ServerConnection) -> None:
         try:
             for raw in connection:
-                message = json.loads(raw)
-                received.append(message)
-                for response in script(message):
-                    connection.send(json.dumps(response))
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    continue
+                received.append(payload)
+                for response in script(payload):
+                    connection.send(response if isinstance(response, str) else json.dumps(response))
         except Exception:
             pass
 
@@ -110,18 +119,37 @@ def serve_script(
         thread.join(timeout=2)
 
 
-def collect(client: Client, count: int, timeout: float = 2.0) -> list[dict[str, Any]]:
+class FakeConnection:
+    """Minimal stand-in for ``websockets.sync.client.Connection``."""
+
+    def __init__(self, incoming: Sequence[str]) -> None:
+        self.sent: list[str | list[str]] = []
+        self._incoming: deque[str] = deque(incoming)
+
+    def send(self, message: str | list[str]) -> None:
+        self.sent.append(message)
+
+    def recv(self, timeout: float | None = None) -> str | bytes:
+        if self._incoming:
+            return self._incoming.popleft()
+        raise TimeoutError
+
+    def close(self) -> None:
+        pass
+
+
+def collect(client: Client, count: int, timeout: float = 2.0) -> list[DecodedServerMessage]:
     deadline = time.monotonic() + timeout
-    messages: list[dict[str, Any]] = []
+    messages: list[DecodedServerMessage] = []
     while len(messages) < count and time.monotonic() < deadline:
-        messages.extend(cast_list(client.drain()))
+        messages.extend(client.drain())
         if len(messages) < count:
             time.sleep(0.01)
     return messages
 
 
-def cast_list(messages: list[Any]) -> list[dict[str, Any]]:
-    return [message for message in messages if isinstance(message, dict)]
+def hello_ack_text() -> str:
+    return json.dumps({"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES})
 
 
 def test_build_hello_and_frame_validate() -> None:
@@ -167,6 +195,34 @@ def test_client_handshake() -> None:
     with serve_script() as (url, _), Client(url) as client:
         assert client.connected
         assert client.capabilities == CAPABILITIES
+        assert client.dropped == 0
+        assert client.unknown_types == 0
+        assert client.drain() == []
+        assert client.poll() is None
+
+
+def test_capabilities_property_returns_a_copy() -> None:
+    with serve_script() as (url, _), Client(url) as client:
+        first = client.capabilities
+        assert first is not None
+        first["vision"] = False
+        first["actions"].append("ability")
+        second = client.capabilities
+        assert second is not None
+        assert second["vision"] is True
+        assert second["actions"] == CAPABILITIES["actions"]
+
+
+def test_connect_returns_a_copy_of_capabilities() -> None:
+    with serve_script() as (url, _):
+        client = Client(url)
+        try:
+            capabilities = client.connect()
+            capabilities["play"] = False
+            assert client.capabilities is not None
+            assert client.capabilities["play"] is True
+        finally:
+            client.close()
 
 
 def test_client_infer() -> None:
@@ -174,6 +230,7 @@ def test_client_infer() -> None:
         with Client(url) as client:
             message = client.infer(b"jpeg", w=419, h=633)
             assert message["type"] == "state"
+            assert isinstance(message["state"], dict)
             assert message["state"]["schema_version"] == "1.2"
         frame = [item for item in received if item["type"] == "frame"][-1]
         assert frame["want"] == ["state"]
@@ -185,9 +242,42 @@ def test_client_decide_sends_consent() -> None:
         with Client(url, consent_training=True) as client:
             message = client.decide(b"jpeg", w=419, h=633)
             assert message["type"] == "play"
+            assert message["play"] == {
+                "type": "deploy",
+                "slot": 0,
+                "xy_norm": (0.5, 0.5),
+                "xy_px": (208.0, 267.0),
+                "game_s": 1.0,
+                "source": "test",
+            }
+            assert message["playable"] == (True, False, False, False)
         frame = [item for item in received if item["type"] == "frame"][-1]
         assert frame["want"] == ["play"]
         assert frame["consent"] == {"training": True}
+
+
+def test_client_decide_accepts_null_play() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        return [
+            {
+                "v": "0.1",
+                "type": "play",
+                "seq": message["seq"],
+                "play": None,
+                "playable": [0, 1],
+            }
+        ]
+
+    with serve_script(script) as (url, _), Client(url) as client:
+        message = client.decide(b"jpeg", w=419, h=633)
+        assert message == {
+            "type": "play",
+            "seq": 1,
+            "play": None,
+            "playable": (True, True, False, False),
+        }
 
 
 def test_client_poll_returns_newest() -> None:
@@ -206,18 +296,71 @@ def test_client_poll_returns_newest() -> None:
         assert newest["seq"] == 8
 
 
+def test_drain_only_returns_decoded_messages_and_counts_drops() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        return [
+            {"v": "0.1", "type": "state", "seq": message["seq"], "state": STATE},
+            "{not json",
+            "123",
+            {"v": "0.1", "type": "play", "seq": "8", "play": PLAY},
+            {"type": "mystery"},
+        ]
+
+    with serve_script(script) as (url, _), Client(url) as client:
+        client.send_frame(b"jpeg", w=419, h=633, seq=7)
+        messages = collect(client, 1)
+        assert [item["type"] for item in messages] == ["state"]
+        deadline = time.monotonic() + 2.0
+        while (
+            client.dropped < 3 or client.unknown_types < 1
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.dropped == 3
+        assert client.unknown_types == 1
+        time.sleep(0.05)
+        assert client.drain() == []
+
+
+def test_unknown_types_are_not_counted_as_drops() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        return [
+            {"type": "mystery", "seq": message["seq"]},
+            {"type": "future_extension"},
+            {"type": "state", "seq": "bad", "state": STATE},
+        ]
+
+    with serve_script(script) as (url, _), Client(url) as client:
+        client.send_frame(b"jpeg", w=419, h=633, seq=7)
+        deadline = time.monotonic() + 2.0
+        while (
+            client.unknown_types < 2 or client.dropped < 1
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert client.unknown_types == 2
+        assert client.dropped == 1
+        assert client.drain() == []
+
+
 def test_client_fragmented_frame() -> None:
     with serve_script() as (url, received):
         with Client(url, max_frame_bytes=30_000) as client:
             client.decide(b"x" * 40_000, w=419, h=633)
         frame = [item for item in received if item["type"] == "frame"][-1]
-        assert len(frame["image"]["b64"]) > 50_000
+        image = frame["image"]
+        assert isinstance(image, dict)
+        b64 = image.get("b64")
+        assert isinstance(b64, str)
+        assert len(b64) > 50_000
 
 
 def test_client_server_error() -> None:
-    def script(message: dict[str, Any]) -> list[dict[str, Any]]:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
         if message.get("type") == "hello":
-            return [{"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}]
+            return [HELLO_ACK]
         return [
             {
                 "v": "0.1",
@@ -234,13 +377,162 @@ def test_client_server_error() -> None:
 
 
 def test_client_request_timeout() -> None:
-    def script(message: dict[str, Any]) -> list[dict[str, Any]]:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
         if message.get("type") == "hello":
-            return [{"v": "0.1", "type": "hello_ack", "capabilities": CAPABILITIES}]
+            return [HELLO_ACK]
         return []
 
     with serve_script(script) as (url, _), Client(url) as client, pytest.raises(ClientTimeout):
         client.decide(b"jpeg", w=419, h=633, timeout=0.2)
+
+
+def test_malformed_hello_ack_is_fatal() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [{"v": "0.1", "type": "hello_ack", "capabilities": {"vision": True}}]
+        return []
+
+    with serve_script(script) as (url, _):
+        client = Client(url, connect_timeout=5.0)
+        with pytest.raises(InvalidAckError) as caught:
+            client.connect()
+        assert "hello_ack.capabilities" in str(caught.value)
+        assert not client.connected
+        assert client.capabilities is None
+        assert client.dropped >= 1
+        assert client.last_drop_reason is not None
+        assert "hello_ack.capabilities" in client.last_drop_reason
+        client.close()
+
+
+def test_handle_overflow_message_is_a_counted_drop() -> None:
+    client = Client("ws://127.0.0.1:1")
+    message = {
+        "type": "play",
+        "seq": 1,
+        "play": {"type": "deploy", "game_s": 10**400, "xy_px": [10**400, 0]},
+    }
+    try:
+        client._handle(json.dumps(message))
+        assert client.dropped == 1
+        assert client.unknown_types == 0
+        assert client.pending == 0
+        assert (
+            client.last_drop_reason
+            == "play.play.game_s: number is too large to represent as a float"
+        )
+    finally:
+        client.close()
+
+
+def test_handle_decoder_bug_is_a_counted_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Client("ws://127.0.0.1:1")
+
+    def boom(payload: object) -> object:
+        raise RuntimeError("decoder bug")
+
+    monkeypatch.setattr("clashnet.client.decode_server_message", boom)
+    try:
+        client._handle(json.dumps({"type": "state", "seq": 1, "state": {}}))
+        assert client.dropped == 1
+        assert client.pending == 0
+        assert client.last_drop_reason == "message: decoder failure"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_for_invalid_json() -> None:
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("{not json")
+        assert client.dropped == 1
+        assert client.last_drop_reason == "message: invalid JSON"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_for_non_object() -> None:
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("123")
+        assert client.dropped == 1
+        assert client.last_drop_reason == "message: must be a JSON object"
+    finally:
+        client.close()
+
+
+def test_last_drop_reason_never_echoes_payload_values() -> None:
+    token = "SECRET-TOKEN-abc123"
+    number = 987654321012345
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle(
+            json.dumps(
+                {
+                    "type": "play",
+                    "seq": number,
+                    "play": {
+                        "type": "deploy",
+                        "game_s": 10**400,
+                        "source": token,
+                        "card": token,
+                    },
+                }
+            )
+        )
+        reason = client.last_drop_reason
+        assert reason == "play.play.game_s: number is too large to represent as a float"
+        assert reason is not None
+        assert token not in reason
+        assert str(number) not in reason
+    finally:
+        client.close()
+
+
+def test_unknown_types_do_not_set_last_drop_reason() -> None:
+    token = "SECRET-TOKEN-abc123"
+    client = Client("ws://127.0.0.1:1")
+    try:
+        client._handle("{not json")
+        previous = client.last_drop_reason
+        client._handle(json.dumps({"type": "mystery", "token": token}))
+        assert client.unknown_types == 1
+        assert client.dropped == 1
+        assert client.last_drop_reason == previous
+        assert token not in (client.last_drop_reason or "")
+    finally:
+        client.close()
+
+
+def test_open_passes_transport_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    captured: list[dict[str, object]] = []
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        captured.append(kwargs)
+        return FakeConnection([])
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+
+    client = Client("ws://fake", connect_timeout=7.0)
+    try:
+        client._open()
+        assert captured[0]["max_size"] == 1 << 20
+        assert captured[0]["open_timeout"] == 7.0
+        assert "additional_headers" not in captured[0]
+    finally:
+        client.close()
+
+    with_headers = Client("ws://fake", connect_timeout=7.0, headers={"X-Token": "secret"})
+    try:
+        with_headers._open()
+        assert captured[1]["open_timeout"] == 7.0
+        assert captured[1]["additional_headers"] == {"X-Token": "secret"}
+    finally:
+        with_headers.close()
 
 
 def test_send_frame_before_connect() -> None:
@@ -275,3 +567,103 @@ def test_decide_helper_with_consent() -> None:
         frame = [item for item in received if item["type"] == "frame"][-1]
         assert frame["want"] == ["play"]
         assert frame["consent"] == {"training": True}
+
+
+def test_client_headers_reach_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    fake = FakeConnection([hello_ack_text()])
+    captured: dict[str, object] = {}
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("ws://fake", headers={"X-Token": "secret"})
+    try:
+        assert client.connect() == CAPABILITIES
+        assert captured["url"] == "ws://fake"
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert kwargs["additional_headers"] == {"X-Token": "secret"}
+    finally:
+        client.close()
+
+
+def test_client_without_headers_omits_additional_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    fake = FakeConnection([hello_ack_text()])
+    captured: dict[str, object] = {}
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        captured["kwargs"] = kwargs
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("ws://fake")
+    try:
+        client.connect()
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert "additional_headers" not in kwargs
+    finally:
+        client.close()
+
+
+def test_client_hello_metadata_and_model_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    fake = FakeConnection([hello_ack_text()])
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client(
+        "ws://fake",
+        hello_metadata={
+            "region": "eu",
+            "v": "9.9",
+            "type": "bogus",
+            "session_id": "evil",
+            "client": {"name": "evil"},
+        },
+        model_version="policy-7",
+    )
+    try:
+        assert client.connect() == CAPABILITIES
+        hello_raw = fake.sent[0]
+        assert isinstance(hello_raw, str)
+        hello = json.loads(hello_raw)
+        assert hello["type"] == "hello"
+        assert hello["v"] == "0.1"
+        assert hello["session_id"] == client.session_id
+        assert hello["region"] == "eu"
+        assert hello["client"] == {
+            "name": "clashnet-client",
+            "version": client.client_version,
+            "model_version": "policy-7",
+        }
+
+        client.send_frame(b"jpeg", w=419, h=633, seq=1)
+        deadline = time.monotonic() + 2.0
+        while len(fake.sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        frame_raw = fake.sent[1]
+        assert isinstance(frame_raw, str)
+        frame = json.loads(frame_raw)
+        assert frame["type"] == "frame"
+        assert "region" not in frame
+        assert "model_version" not in frame
+    finally:
+        client.close()
+
+
+def test_invalid_headers_are_rejected() -> None:
+    with pytest.raises(ValueError):
+        Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": 1}))
+    with pytest.raises(ValueError):
+        Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": None}))
