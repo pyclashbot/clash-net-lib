@@ -27,7 +27,7 @@ validate = ["jsonschema>=4.23"]
 test = [
   "pytest>=8.3",
   "jsonschema>=4.23",
-  "ruff>=0.6",
+  "ruff>=0.17.6",
   "ty==1.2.0",
   "websockets>=13,<16",
 ]
