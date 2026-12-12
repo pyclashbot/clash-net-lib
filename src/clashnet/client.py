@@ -22,6 +22,11 @@ The client is synchronous and built for a game loop:
 - ``request()`` / ``infer()`` / ``decide()`` are blocking conveniences for scripts/tests.
 - A single worker thread owns the connection, hello handshake, sends, and receives.
 - Reconnects with backoff and re-sends ``hello``.
+- ``connected`` reports the live socket: it is ``False`` as soon as a socket that
+  completed ``hello_ack`` is gone, and ``capabilities`` is cleared with it.
+- A handshake rejection that cannot succeed on retry (any 4xx, a malformed upgrade
+  response) is fatal on the first attempt; only connection failures, timeouts, and 5xx
+  responses retry, within ``connect_timeout``.
 """
 
 from __future__ import annotations
@@ -262,6 +267,7 @@ class Client:
         self._conn: _Connection | None = None
         self._capabilities: Capabilities | None = None
         self._fatal: ClientError | None = None
+        self._handshake_deadline: float | None = None
         self._last_error: str | None = None
         self._seq = itertools.count(1)
         self._dropped = 0
@@ -288,11 +294,23 @@ class Client:
 
     @property
     def connected(self) -> bool:
-        return (
-            self._thread is not None
-            and self._thread.is_alive()
-            and self._capabilities is not None
-        )
+        """Whether a live socket has completed ``hello_ack``.
+
+        This tracks the socket, not just the worker thread: a dropped or closed
+        connection reports ``False`` immediately, even while a reconnect is pending.
+        """
+        thread = self._thread
+        return thread is not None and thread.is_alive() and self._capabilities is not None
+
+    @property
+    def fatal(self) -> ClientError | None:
+        """The typed error that stopped the worker for good, or ``None`` while healthy.
+
+        It is set whenever :meth:`connect` fails and whenever :attr:`reconnect` is
+        ``False`` and the connection is lost; it is cleared by the next
+        :meth:`connect`.
+        """
+        return self._fatal
 
     @property
     def last_error(self) -> str | None:
@@ -335,13 +353,17 @@ class Client:
 
     def connect(self) -> Capabilities:
         """Open the socket and wait for a valid ``hello_ack``."""
-        if self._thread is not None and self._thread.is_alive():
+        thread = self._thread
+        if thread is not None and thread.is_alive() and self._capabilities is not None:
             raise ClientError("client is already connected")
-        self._stop.clear()
-        self._fatal = None
-        self._capabilities = None
-        self._thread = threading.Thread(target=self._run, name="clashnet-client", daemon=True)
-        self._thread.start()
+        if thread is None or not thread.is_alive():
+            self._stop.clear()
+            self._fatal = None
+            self._capabilities = None
+            self._handshake_deadline = time.monotonic() + self.connect_timeout
+            thread = threading.Thread(target=self._run, name="clashnet-client", daemon=True)
+            self._thread = thread
+            thread.start()
 
         deadline = time.monotonic() + self.connect_timeout
         timed_out = False
@@ -350,6 +372,9 @@ class Client:
             while self._capabilities is None:
                 if self._fatal is not None:
                     fatal = self._fatal
+                    break
+                if not thread.is_alive():
+                    # The worker stopped without a handshake (for example close()).
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -370,6 +395,8 @@ class Client:
         """Stop the worker and close the socket. Idempotent."""
         self._stop.set()
         with self._cv:
+            self._capabilities = None
+            self._handshake_deadline = None
             self._cv.notify_all()
         connection = self._conn
         if connection is not None:
@@ -562,43 +589,79 @@ class Client:
                         continue
                     self._handle(raw)
             except ClientError as exc:
-                self._fatal = exc
-                with self._cv:
-                    self._cv.notify_all()
-                break
+                self._last_error = str(exc)
+                self._record_fatal(exc)
+                return
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
-                if self._stop.is_set():
-                    break
-                if not self.reconnect:
-                    break
-                self._stop.wait(backoff)
-                backoff = min(backoff * 2, 10.0)
             finally:
                 if connection is not None:
                     with contextlib.suppress(Exception):
                         connection.close()
                 self._conn = None
+                # No socket can be trusted after this point, so ``connected`` and
+                # ``capabilities`` must not describe the connection that just died.
+                self._mark_disconnected()
+            if self._stop.is_set():
+                return
+            if not self.reconnect:
+                self._record_fatal(ClientError(f"connection lost: {self._last_error}"))
+                return
+            self._stop.wait(backoff)
+            backoff = min(backoff * 2, 10.0)
+
+    def _record_fatal(self, exc: ClientError) -> None:
+        """Record why the worker stopped and wake anything waiting on the handshake."""
+        with self._cv:
+            self._fatal = exc
+            self._cv.notify_all()
+
+    def _mark_disconnected(self) -> None:
+        """Forget the handshake of a dead socket so ``connected`` reports ``False``."""
+        with self._cv:
+            self._capabilities = None
+            self._cv.notify_all()
 
     def _open(self) -> _Connection:
         try:
+            from websockets.exceptions import InvalidStatus
             from websockets.sync.client import connect
         except ImportError as exc:
-            raise ClientError(
-                "install 'clash-net-lib[client]' for the WebSocket binding"
-            ) from exc
-        if self.headers:
+            raise ClientError("install 'clash-net-lib[client]' for the WebSocket binding") from exc
+        open_timeout = self._open_timeout()
+        try:
+            if self.headers:
+                return connect(
+                    self.url,
+                    max_size=1 << 20,
+                    open_timeout=open_timeout,
+                    additional_headers=dict(self.headers),
+                )
             return connect(
                 self.url,
                 max_size=1 << 20,
-                open_timeout=self.connect_timeout,
-                additional_headers=dict(self.headers),
+                open_timeout=open_timeout,
             )
-        return connect(
-            self.url,
-            max_size=1 << 20,
-            open_timeout=self.connect_timeout,
-        )
+        except InvalidStatus as exc:
+            status = exc.response.status_code
+            if 500 <= status <= 599:
+                # The server is healthy but unavailable; a retry can succeed.
+                raise
+            # A rejected upgrade (401/403/404, ...) will not succeed on retry.
+            raise ClientError(f"handshake rejected: HTTP {status}") from None
+        except OSError:
+            # Connection refused, reset, DNS, or an open timeout: transient.
+            raise
+        except Exception as exc:
+            raise ClientError(f"handshake failed: {type(exc).__name__}") from None
+
+    def _open_timeout(self) -> float:
+        """Per-attempt open timeout, clamped to what is left of the handshake budget."""
+        timeout = self.connect_timeout
+        deadline = self._handshake_deadline
+        if deadline is None:
+            return timeout
+        return max(0.05, min(timeout, deadline - time.monotonic()))
 
     def _send(self, connection: _Connection, message: ClientMessage) -> None:
         payload = self._prepare(message)
@@ -647,6 +710,8 @@ class Client:
             capabilities = message["capabilities"]
             with self._cv:
                 self._capabilities = capabilities
+                # The handshake is done; a later reconnect gets a fresh budget.
+                self._handshake_deadline = None
                 self._cv.notify_all()
             return
         with self._cv:

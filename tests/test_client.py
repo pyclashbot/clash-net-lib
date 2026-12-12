@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import base64
 import json
+import socket
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import cast
 
 import pytest
@@ -16,6 +17,7 @@ from websockets.sync.server import ServerConnection, serve
 
 from clashnet.client import (
     Client,
+    ClientError,
     ClientNotConnected,
     ClientTimeout,
     InvalidAckError,
@@ -136,6 +138,84 @@ class FakeConnection:
 
     def close(self) -> None:
         pass
+
+
+@contextmanager
+def serve_http_status(status: int, reason: str) -> Generator[tuple[str, list[int]], None, None]:
+    """A real TCP server that rejects every WebSocket upgrade with an HTTP status."""
+    attempts: list[int] = []
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    stop = threading.Event()
+
+    def serve_upgrades() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            attempts.append(status)
+            with connection:
+                connection.settimeout(2.0)
+                with suppress(OSError):
+                    connection.recv(65536)
+                    connection.sendall(
+                        (
+                            f"HTTP/1.1 {status} {reason}\r\n"
+                            "Content-Type: text/plain\r\n"
+                            "Content-Length: 0\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                    )
+
+    thread = threading.Thread(target=serve_upgrades, daemon=True)
+    thread.start()
+    try:
+        yield f"ws://127.0.0.1:{port}", attempts
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(timeout=2.0)
+
+
+@contextmanager
+def serve_until_released() -> Generator[tuple[str, threading.Event], None, None]:
+    """A real server that completes ``hello`` and holds the socket until released."""
+    release = threading.Event()
+
+    def handler(connection: ServerConnection) -> None:
+        try:
+            for raw in connection:
+                payload = json.loads(raw)
+                if isinstance(payload, dict) and payload.get("type") == "hello":
+                    connection.send(json.dumps(HELLO_ACK))
+                    release.wait(timeout=10.0)
+                    return
+        finally:
+            connection.close()
+
+    server = serve(handler, host="127.0.0.1", port=0)
+    port = server.socket.getsockname()[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"ws://127.0.0.1:{port}", release
+    finally:
+        release.set()
+        server.shutdown()
+        thread.join(timeout=2)
+
+
+def unused_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
 
 
 def collect(client: Client, count: int, timeout: float = 2.0) -> list[DecodedServerMessage]:
@@ -313,9 +393,7 @@ def test_drain_only_returns_decoded_messages_and_counts_drops() -> None:
         messages = collect(client, 1)
         assert [item["type"] for item in messages] == ["state"]
         deadline = time.monotonic() + 2.0
-        while (
-            client.dropped < 3 or client.unknown_types < 1
-        ) and time.monotonic() < deadline:
+        while (client.dropped < 3 or client.unknown_types < 1) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert client.dropped == 3
         assert client.unknown_types == 1
@@ -336,9 +414,7 @@ def test_unknown_types_are_not_counted_as_drops() -> None:
     with serve_script(script) as (url, _), Client(url) as client:
         client.send_frame(b"jpeg", w=419, h=633, seq=7)
         deadline = time.monotonic() + 2.0
-        while (
-            client.unknown_types < 2 or client.dropped < 1
-        ) and time.monotonic() < deadline:
+        while (client.unknown_types < 2 or client.dropped < 1) and time.monotonic() < deadline:
             time.sleep(0.01)
         assert client.unknown_types == 2
         assert client.dropped == 1
@@ -667,3 +743,90 @@ def test_invalid_headers_are_rejected() -> None:
         Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": 1}))
     with pytest.raises(ValueError):
         Client("ws://fake", headers=cast(Mapping[str, str], {"X-Token": None}))
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(401, "Unauthorized"), (403, "Forbidden"), (404, "Not Found")],
+)
+def test_rejected_handshake_fails_fast_without_retrying(status: int, reason: str) -> None:
+    """A rejected upgrade cannot succeed on retry, so it is fatal on the first attempt."""
+    with serve_http_status(status, reason) as (url, attempts):
+        client = Client(url, connect_timeout=5.0)
+        started = time.monotonic()
+        with pytest.raises(ClientError) as caught:
+            client.connect()
+        elapsed = time.monotonic() - started
+        try:
+            assert not isinstance(caught.value, ClientTimeout)
+            assert f"HTTP {status}" in str(caught.value)
+            assert client.fatal is not None
+            assert str(client.fatal) == str(caught.value)
+            assert len(attempts) == 1
+            assert elapsed < 1.0
+            assert not client.connected
+            assert client.capabilities is None
+        finally:
+            client.close()
+
+
+def test_transient_handshake_failure_retries_within_connect_timeout() -> None:
+    """A 5xx upgrade rejection is worth retrying, but the handshake stays bounded."""
+    connect_timeout = 1.2
+    with serve_http_status(503, "Service Unavailable") as (url, attempts):
+        client = Client(url, connect_timeout=connect_timeout)
+        started = time.monotonic()
+        with pytest.raises(ClientTimeout):
+            client.connect()
+        elapsed = time.monotonic() - started
+        try:
+            assert len(attempts) >= 2
+            assert elapsed < connect_timeout + 1.0
+            assert not client.connected
+            assert client.capabilities is None
+        finally:
+            client.close()
+
+
+def test_connection_loss_clears_connected_and_capabilities() -> None:
+    """A socket that dies after ``hello_ack`` must not keep reporting a connection."""
+    with serve_until_released() as (url, release):
+        client = Client(url, reconnect=False, connect_timeout=5.0)
+        try:
+            assert client.connect() == CAPABILITIES
+            assert client.connected
+
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while client.connected and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+            assert not client.connected
+            assert client.capabilities is None
+            assert client.fatal is not None
+            with pytest.raises(ClientNotConnected):
+                client.send_frame(b"jpeg", w=419, h=633, seq=1)
+        finally:
+            client.close()
+
+
+def test_connect_fails_fast_when_reconnect_is_disabled() -> None:
+    """With ``reconnect=False`` the worker must wake ``connect()`` instead of stalling."""
+    client = Client(
+        f"ws://127.0.0.1:{unused_port()}",
+        reconnect=False,
+        connect_timeout=5.0,
+    )
+    started = time.monotonic()
+    with pytest.raises(ClientError) as caught:
+        client.connect()
+    elapsed = time.monotonic() - started
+    try:
+        assert not isinstance(caught.value, ClientTimeout)
+        assert "connection lost" in str(caught.value)
+        assert client.fatal is not None
+        assert str(client.fatal) == str(caught.value)
+        assert elapsed < 1.0
+        assert not client.connected
+    finally:
+        client.close()
