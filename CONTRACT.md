@@ -134,6 +134,14 @@ authoritative for deployability; clients SHOULD still re-check before clicking.
 - Text messages larger than 30 KB are fragmented.
 - Responses correlate by `seq`; clients drop stale plays.
 - Reconnect with backoff and a fresh `hello`.
+- `connect()` fails fast when the server rejects the upgrade. A 4xx response (for
+  example `401` or `403`) or a malformed upgrade raises `ClientError` on the first
+  attempt; only connection failures, open timeouts, and 5xx responses retry, and the whole
+  handshake stays bounded by `connect_timeout`.
+- `connected` describes the live socket: it becomes `False` as soon as the socket that
+  completed `hello_ack` is gone (drop, close, or reconnect), and `capabilities` is cleared
+  with it. `fatal` carries the `ClientError` that stopped the worker for good, or `None`
+  while healthy.
 - `consent.training` is sent on every frame when configured.
 - `send_frame()` is non-blocking; `poll()` / `drain()` receive; `request()` / `infer()` /
   `decide()` are blocking conveniences.
