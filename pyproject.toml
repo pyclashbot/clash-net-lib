@@ -22,14 +22,14 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-client = ["websockets>=13,<16"]
+client = ["websockets>=17.4,<18"]
 validate = ["jsonschema>=4.26.0"]
 test = [
   "pytest>=8.3",
   "jsonschema>=4.26.0",
   "ruff>=0.17.6",
   "ty==1.2.0",
-  "websockets>=13,<16",
+  "websockets>=17.4,<18",
 ]
 
 [project.scripts]
