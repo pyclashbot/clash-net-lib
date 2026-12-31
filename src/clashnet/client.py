@@ -16,11 +16,15 @@ immediately, so no defensive copy is needed.
 
 The client is synchronous and built for a game loop:
 
-- ``send_frame()`` is non-blocking; frames go into a small bounded queue.
-- ``poll()`` / ``drain()`` return decoded server messages (``QueuedServerMessage``,
-  never ``hello_ack``) without blocking.
+- ``send_frame()`` sends inline from the calling thread (no polling delay). A small
+  bounded drop-oldest queue absorbs concurrent callers while one send is in flight;
+  the queue holds at most two frames and is drained by whichever caller owns the
+  send, so a single caller blocks only for its own ``send()``.
+- ``wait_for_message()`` / ``poll()`` block on the receive condition until a decoded
+  message arrives (or the connection closes); ``drain()`` returns queued messages
+  (``QueuedServerMessage``, never ``hello_ack``) without blocking.
 - ``request()`` / ``infer()`` / ``decide()`` are blocking conveniences for scripts/tests.
-- A single worker thread owns the connection, hello handshake, sends, and receives.
+- A single worker thread owns the connection, hello handshake, and receives.
 - Reconnects with backoff and re-sends ``hello``.
 - ``connected`` reports the live socket: it is ``False`` as soon as a socket that
   completed ``hello_ack`` is gone, and ``capabilities`` is cleared with it.
@@ -36,6 +40,7 @@ import contextlib
 import copy
 import itertools
 import json
+import ssl
 import threading
 import time
 import uuid
@@ -136,6 +141,9 @@ class _ClientOptions(TypedDict, total=False):
     headers: Mapping[str, str] | None
     hello_metadata: Mapping[str, object] | None
     model_version: str | None
+    compression: str | None
+    ping_interval: float | None
+    ssl_context: ssl.SSLContext | None
 
 
 class _ClientHelperOptions(TypedDict, total=False):
@@ -155,6 +163,9 @@ class _ClientHelperOptions(TypedDict, total=False):
     headers: Mapping[str, str] | None
     hello_metadata: Mapping[str, object] | None
     model_version: str | None
+    compression: str | None
+    ping_interval: float | None
+    ssl_context: ssl.SSLContext | None
 
 
 def build_hello(
@@ -241,6 +252,9 @@ class Client:
         headers: Mapping[str, str] | None = None,
         hello_metadata: Mapping[str, object] | None = None,
         model_version: str | None = None,
+        compression: str | None = "deflate",
+        ping_interval: float | None = 20.0,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         if not url:
             raise ValueError("url is required")
@@ -258,11 +272,17 @@ class Client:
         self.headers = _validate_headers(headers)
         self.hello_metadata: dict[str, object] = dict(hello_metadata or {})
         self.model_version = model_version
+        self.compression = compression
+        self.ping_interval = ping_interval
 
         self._stop = threading.Event()
         self._cv = threading.Condition()
         self._tx: deque[ClientMessage] = deque(maxlen=2)
         self._rx: deque[QueuedServerMessage] = deque(maxlen=64)
+        self._sending = False
+        self._send_lock = threading.Lock()
+        self._ssl_context = ssl_context
+        self._ssl_context_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._conn: _Connection | None = None
         self._capabilities: Capabilities | None = None
@@ -421,7 +441,12 @@ class Client:
         want: Sequence[Literal["state", "play"]] = ("state", "play"),
         consent_training: bool | None = None,
     ) -> None:
-        """Queue a frame. Non-blocking; the oldest queued frame is dropped under pressure."""
+        """Send a frame inline from the calling thread.
+
+        A single caller blocks only for its own ``send()``. If other callers submit
+        frames while a send is in flight, the oldest pending frame is dropped once
+        more than two are queued; the caller owning the send flushes the queue.
+        """
         if not self.connected:
             raise ClientNotConnected("call connect() before send_frame()")
         consent = self.consent_training if consent_training is None else consent_training
@@ -442,19 +467,34 @@ class Client:
                 self._tx.popleft()
             self._tx.append(message)
             self._cv.notify_all()
+        self._flush_tx()
 
     def poll(self, timeout: float = 0.0) -> QueuedServerMessage | None:
-        """Return the newest queued decoded message, discarding older ones."""
+        """Return the newest queued decoded message, discarding older ones.
+
+        Waits up to ``timeout`` on the receive condition; returns ``None`` early if
+        the connection closes or the worker stops.
+        """
         deadline = time.monotonic() + max(timeout, 0.0)
         with self._cv:
-            while not self._rx:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._cv.wait(remaining)
+            if not self._wait_for_message_locked(deadline):
+                return None
             newest = self._rx.pop()
             self._rx.clear()
             return newest
+
+    def wait_for_message(self, timeout: float | None = None) -> QueuedServerMessage | None:
+        """Block until a decoded message is queued and return the oldest one.
+
+        Waits on the receive condition (no polling). ``timeout=None`` waits until a
+        message arrives or the connection closes. Returns ``None`` on timeout or when
+        the worker stops / the socket is disconnected.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+        with self._cv:
+            if not self._wait_for_message_locked(deadline):
+                return None
+            return self._rx.popleft()
 
     def drain(self) -> list[QueuedServerMessage]:
         """Return and clear all queued decoded messages in arrival order."""
@@ -560,6 +600,27 @@ class Client:
                     raise ClientTimeout(f"timed out waiting for {sorted(types)} seq={seq}")
                 self._cv.wait(remaining)
 
+    def _wait_for_message_locked(self, deadline: float | None) -> bool:
+        """Wait until ``_rx`` is non-empty; caller holds ``_cv``.
+
+        Returns ``False`` when the deadline passes or the worker can no longer
+        deliver messages (disconnected, fatal, closed, or stopped).
+        """
+        while not self._rx:
+            thread = self._thread
+            if self._stop.is_set() or self._fatal is not None:
+                return False
+            if thread is not None and (not thread.is_alive() or self._capabilities is None):
+                return False
+            if deadline is None:
+                self._cv.wait()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cv.wait(remaining)
+        return True
+
     # ---- worker ---------------------------------------------------------
 
     def _run(self) -> None:
@@ -579,12 +640,11 @@ class Client:
                 )
                 backoff = 0.5
                 while not self._stop.is_set():
-                    queued = self._pop_tx()
-                    if queued is not None:
-                        self._send(connection, queued)
-                        continue
+                    # websockets' sync connection already reads the socket in its own
+                    # event thread; recv() is a queue-get, so block with no timeout
+                    # instead of polling. Frames are sent inline by send_frame().
                     try:
-                        raw = connection.recv(timeout=0.05)
+                        raw = connection.recv(timeout=None)
                     except TimeoutError:
                         continue
                     self._handle(raw)
@@ -629,18 +689,43 @@ class Client:
         except ImportError as exc:
             raise ClientError("install 'clash-net-lib[client]' for the WebSocket binding") from exc
         open_timeout = self._open_timeout()
+        ssl_context = self._ssl_context_for_url()
         try:
             if self.headers:
+                headers = dict(self.headers)
+                if ssl_context is not None:
+                    return connect(
+                        self.url,
+                        max_size=1 << 20,
+                        open_timeout=open_timeout,
+                        additional_headers=headers,
+                        compression=self.compression,
+                        ping_interval=self.ping_interval,
+                        ssl=ssl_context,
+                    )
                 return connect(
                     self.url,
                     max_size=1 << 20,
                     open_timeout=open_timeout,
-                    additional_headers=dict(self.headers),
+                    additional_headers=headers,
+                    compression=self.compression,
+                    ping_interval=self.ping_interval,
+                )
+            if ssl_context is not None:
+                return connect(
+                    self.url,
+                    max_size=1 << 20,
+                    open_timeout=open_timeout,
+                    compression=self.compression,
+                    ping_interval=self.ping_interval,
+                    ssl=ssl_context,
                 )
             return connect(
                 self.url,
                 max_size=1 << 20,
                 open_timeout=open_timeout,
+                compression=self.compression,
+                ping_interval=self.ping_interval,
             )
         except InvalidStatus as exc:
             status = exc.response.status_code
@@ -663,14 +748,47 @@ class Client:
             return timeout
         return max(0.05, min(timeout, deadline - time.monotonic()))
 
+    def _ssl_context_for_url(self) -> ssl.SSLContext | None:
+        """Return the shared TLS context for ``wss://`` URLs (reused across connects)."""
+        if not self.url.lower().startswith("wss://"):
+            return None
+        with self._ssl_context_lock:
+            if self._ssl_context is None:
+                self._ssl_context = ssl.create_default_context()
+            return self._ssl_context
+
     def _send(self, connection: _Connection, message: ClientMessage) -> None:
         payload = self._prepare(message)
         text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
         chunks = chunk_text(text, self.max_frame_bytes)
-        if len(chunks) == 1:
-            connection.send(text)
-        else:
-            connection.send(chunks)
+        with self._send_lock:
+            if len(chunks) == 1:
+                connection.send(text)
+            else:
+                connection.send(chunks)
+
+    def _flush_tx(self) -> None:
+        """Send queued frames on the calling thread; only one caller flushes."""
+        with self._cv:
+            if self._sending:
+                return
+            self._sending = True
+        try:
+            while True:
+                with self._cv:
+                    if not self._tx:
+                        self._sending = False
+                        return
+                    message = self._tx.popleft()
+                    connection = self._conn
+                if connection is None:
+                    raise ClientNotConnected("connection lost before frame could be sent")
+                self._send(connection, message)
+        except BaseException:
+            with self._cv:
+                self._sending = False
+                self._cv.notify_all()
+            raise
 
     def _prepare(self, message: ClientMessage) -> Mapping[str, object]:
         if message["type"] != "hello":
@@ -686,10 +804,6 @@ class Client:
             client["model_version"] = self.model_version
             payload["client"] = client
         return payload
-
-    def _pop_tx(self) -> ClientMessage | None:
-        with self._cv:
-            return self._tx.popleft() if self._tx else None
 
     def _handle(self, raw: str | bytes) -> None:
         try:
