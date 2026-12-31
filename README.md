@@ -125,11 +125,11 @@ with Client(
     play_message = client.decide(jpeg_bytes, w=419, h=633)  # DecodedPlayMessage
     play = play_message["play"]  # DecodedPlay | None (null is valid)
 
-# streaming (non-blocking send + poll)
+# streaming (inline send + blocking receive; no polling loop)
 client = Client("wss://example/ws", consent_training=False)
 client.connect()  # -> Capabilities
 client.send_frame(jpeg_bytes, w=419, h=633, seq=1, want=("state", "play"))
-message = client.poll(timeout=0.5)  # DecodedServerMessage | None
+message = client.wait_for_message(timeout=0.5)  # DecodedServerMessage | None
 client.close()
 
 print(client.dropped)          # malformed inbound messages (never queued)

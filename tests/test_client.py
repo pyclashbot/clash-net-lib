@@ -127,17 +127,31 @@ class FakeConnection:
     def __init__(self, incoming: Sequence[str]) -> None:
         self.sent: list[str | list[str]] = []
         self._incoming: deque[str] = deque(incoming)
+        self._closed = threading.Event()
+        self._cv = threading.Condition()
 
     def send(self, message: str | list[str]) -> None:
         self.sent.append(message)
 
     def recv(self, timeout: float | None = None) -> str | bytes:
-        if self._incoming:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cv:
+            while not self._incoming:
+                if self._closed.is_set():
+                    raise ConnectionError("closed")
+                if deadline is None:
+                    self._cv.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self._cv.wait(remaining)
             return self._incoming.popleft()
-        raise TimeoutError
 
     def close(self) -> None:
-        pass
+        self._closed.set()
+        with self._cv:
+            self._cv.notify_all()
 
 
 @contextmanager
@@ -598,7 +612,10 @@ def test_open_passes_transport_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
         client._open()
         assert captured[0]["max_size"] == 1 << 20
         assert captured[0]["open_timeout"] == 7.0
+        assert captured[0]["compression"] == "deflate"
+        assert captured[0]["ping_interval"] == 20.0
         assert "additional_headers" not in captured[0]
+        assert "ssl" not in captured[0]
     finally:
         client.close()
 
@@ -609,6 +626,19 @@ def test_open_passes_transport_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
         assert captured[1]["additional_headers"] == {"X-Token": "secret"}
     finally:
         with_headers.close()
+
+    tuned = Client(
+        "ws://fake",
+        connect_timeout=7.0,
+        compression=None,
+        ping_interval=0.15,
+    )
+    try:
+        tuned._open()
+        assert captured[2]["compression"] is None
+        assert captured[2]["ping_interval"] == 0.15
+    finally:
+        tuned.close()
 
 
 def test_send_frame_before_connect() -> None:
@@ -829,4 +859,133 @@ def test_connect_fails_fast_when_reconnect_is_disabled() -> None:
         assert elapsed < 1.0
         assert not client.connected
     finally:
+        client.close()
+
+
+def test_wss_reuses_one_ssl_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ssl
+
+    import websockets.sync.client as ws_client
+
+    captured: list[dict[str, object]] = []
+
+    def fake_connect(url: str, **kwargs: object) -> FakeConnection:
+        captured.append(kwargs)
+        return FakeConnection([])
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("wss://fake")
+    try:
+        client._open()
+        client._open()
+        assert captured[0]["ssl"] is captured[1]["ssl"]
+        assert isinstance(captured[0]["ssl"], ssl.SSLContext)
+    finally:
+        client.close()
+
+
+def test_wait_for_message_blocks_until_reply_then_times_out() -> None:
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        time.sleep(0.03)
+        return [
+            {
+                "v": "0.1",
+                "type": "play",
+                "seq": message["seq"],
+                "play": PLAY,
+                "playable": [0],
+            }
+        ]
+
+    with serve_script(script) as (url, _), Client(url) as client:
+        started = time.perf_counter()
+        client.send_frame(b"jpeg", w=419, h=633, seq=1, want=("play",))
+        message = client.wait_for_message(timeout=1.0)
+        elapsed = time.perf_counter() - started
+        assert message is not None
+        assert message["seq"] == 1
+        assert 0.02 <= elapsed < 0.25
+
+        started = time.perf_counter()
+        assert client.wait_for_message(timeout=0.05) is None
+        elapsed = time.perf_counter() - started
+        assert 0.04 <= elapsed < 0.2
+
+
+def test_local_loopback_send_to_reply_latency_is_event_driven() -> None:
+    """Real client + loopback server with 3 ms fake compute: no polling stall."""
+
+    def script(message: dict[str, object]) -> list[dict[str, object] | str]:
+        if message.get("type") == "hello":
+            return [HELLO_ACK]
+        time.sleep(0.003)
+        return [
+            {
+                "v": "0.1",
+                "type": "play",
+                "seq": message["seq"],
+                "play": PLAY,
+                "playable": [0],
+            }
+        ]
+
+    delays: list[float] = []
+    with serve_script(script) as (url, _), Client(url) as client:
+        for seq in range(1, 16):
+            started = time.perf_counter()
+            client.send_frame(b"jpeg", w=419, h=633, seq=seq, want=("play",))
+            message = client.wait_for_message(timeout=1.0)
+            delays.append(time.perf_counter() - started)
+            assert message is not None
+            assert message["seq"] == seq
+    delays.sort()
+    p50 = delays[len(delays) // 2]
+    assert p50 < 0.015, f"send->reply p50={p50 * 1000:.1f} ms"
+
+
+def test_bounded_queue_drops_oldest_under_concurrent_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    import websockets.sync.client as ws_client
+
+    class GatedConnection(FakeConnection):
+        def __init__(self, incoming: Sequence[str]) -> None:
+            super().__init__(incoming)
+            self.frame_send_started = threading.Event()
+            self.release_frame_send = threading.Event()
+            self.frame_seqs: list[int] = []
+
+        def send(self, message: str | list[str]) -> None:
+            if isinstance(message, str):
+                payload = json.loads(message)
+                if payload.get("type") == "frame":
+                    self.frame_seqs.append(int(payload["seq"]))
+                    self.frame_send_started.set()
+                    assert self.release_frame_send.wait(timeout=2.0)
+            super().send(message)
+
+    fake = GatedConnection([hello_ack_text()])
+    monkeypatch.setattr(ws_client, "connect", lambda url, **kwargs: fake)
+    client = Client("ws://fake")
+    try:
+        client.connect()
+        first = threading.Thread(
+            target=lambda: client.send_frame(b"jpeg", w=419, h=633, seq=1, want=("play",)),
+        )
+        first.start()
+        assert fake.frame_send_started.wait(timeout=1.0)
+
+        started = time.monotonic()
+        for seq in (2, 3, 4):
+            client.send_frame(b"jpeg", w=419, h=633, seq=seq, want=("play",))
+        assert time.monotonic() - started < 0.1
+        assert list(client._tx)  # queue bounded, frames pending behind the in-flight send
+        assert len(client._tx) == 2
+
+        fake.release_frame_send.set()
+        first.join(timeout=2.0)
+        assert not first.is_alive()
+        assert fake.frame_seqs == [1, 3, 4]
+    finally:
+        fake.release_frame_send.set()
         client.close()
