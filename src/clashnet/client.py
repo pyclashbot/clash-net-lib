@@ -62,6 +62,7 @@ from .decode import (
     decode_server_message,
 )
 from .types import (
+    ByeMessage,
     Capabilities,
     ClientMessage,
     FrameMessage,
@@ -78,6 +79,7 @@ __all__ = [
     "InvalidAckError",
     "ServerError",
     "build_binary_frame",
+    "build_bye",
     "build_frame",
     "build_hello",
     "chunk_text",
@@ -189,6 +191,13 @@ def build_hello(
         "session_id": session_id,
         "client": {"name": client_name, "version": client_version},
     }
+
+
+def build_bye(*, session_id: str) -> ByeMessage:
+    """Build a valid ``bye`` message."""
+    if not session_id:
+        raise ValueError("session_id is required")
+    return {"v": PROTOCOL_VERSION, "type": "bye", "session_id": session_id}
 
 
 def _frame_header(
@@ -353,6 +362,7 @@ class Client:
         self.ping_interval = ping_interval
 
         self._stop = threading.Event()
+        self._close_lock = threading.Lock()
         self._cv = threading.Condition()
         self._tx: deque[ClientMessage | bytes] = deque(maxlen=2)
         self._rx: deque[QueuedServerMessage] = deque(maxlen=64)
@@ -489,21 +499,45 @@ class Client:
         raise ClientError("connection closed before hello_ack")
 
     def close(self) -> None:
-        """Stop the worker and close the socket. Idempotent."""
-        self._stop.set()
-        with self._cv:
-            self._capabilities = None
-            self._handshake_deadline = None
-            self._cv.notify_all()
-        connection = self._conn
-        if connection is not None:
+        """Send a best-effort ``bye``, stop the worker, and close the socket.
+
+        Idempotent and safe when the socket is already closed or was never opened.
+        The ``bye`` lets a metering server flush the session on its message path
+        before the WebSocket close; it is bounded by a short timeout and never
+        prevents or delays closing the socket for long.
+        """
+        with self._close_lock:
+            connection = self._conn
+            if connection is not None:
+                self._send_bye(connection)
+            self._stop.set()
+            with self._cv:
+                self._capabilities = None
+                self._handshake_deadline = None
+                self._cv.notify_all()
+            if connection is not None:
+                with contextlib.suppress(Exception):
+                    connection.close()
+            thread = self._thread
+            if thread is not None:
+                thread.join(timeout=5.0)
+                self._thread = None
+            self._conn = None
+
+    def _send_bye(self, connection: _Connection) -> None:
+        """Send ``bye`` before close, suppressing errors and bounding the wait."""
+        try:
+            bye = build_bye(session_id=self.session_id)
+        except Exception:
+            return
+
+        def send() -> None:
             with contextlib.suppress(Exception):
-                connection.close()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=5.0)
-            self._thread = None
-        self._conn = None
+                self._send(connection, bye)
+
+        sender = threading.Thread(target=send, name="clashnet-bye", daemon=True)
+        sender.start()
+        sender.join(timeout=0.5)
 
     def send_frame(
         self,
