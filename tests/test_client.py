@@ -23,6 +23,7 @@ from clashnet.client import (
     InvalidAckError,
     ServerError,
     build_binary_frame,
+    build_bye,
     build_frame,
     build_hello,
     chunk_text,
@@ -339,6 +340,14 @@ def test_build_hello_and_frame_validate() -> None:
 def test_build_frame_rejects_empty_image() -> None:
     with pytest.raises(ValueError):
         build_frame(session_id="s", seq=1, image=b"", w=1, h=1)
+
+
+def test_build_bye_validates() -> None:
+    bye = build_bye(session_id="session")
+    validate_envelope(bye)
+    assert bye == {"v": "0.1", "type": "bye", "session_id": "session"}
+    with pytest.raises(ValueError):
+        build_bye(session_id="")
 
 
 def test_build_binary_frame_matches_edge_layout() -> None:
@@ -841,6 +850,146 @@ def test_connect_helper() -> None:
             assert client.capabilities == CAPABILITIES
         finally:
             client.close()
+
+
+def test_close_sends_bye_before_closing_socket() -> None:
+    with serve_script() as (url, received):
+        client = Client(url, reconnect=False)
+        client.connect()
+        try:
+            assert client.connected
+        finally:
+            client.close()
+        deadline = time.monotonic() + 2.0
+        while not any(item.get("type") == "bye" for item in received):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    assert [item.get("type") for item in received] == ["hello", "bye"]
+    assert received[-1] == {
+        "v": "0.1",
+        "type": "bye",
+        "session_id": client.session_id,
+    }
+
+
+def test_close_sends_bye_then_closes_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets.sync.client as ws_client
+
+    class RecordingConnection(FakeConnection):
+        def __init__(self, incoming: Sequence[str]) -> None:
+            super().__init__(incoming)
+            self.events: list[str] = []
+
+        def send(self, message: str | bytes | list[str]) -> None:
+            self.events.append("send")
+            super().send(message)
+
+        def close(self) -> None:
+            self.events.append("close")
+            super().close()
+
+    fake = RecordingConnection([hello_ack_text()])
+
+    def fake_connect(url: str, **kwargs: object) -> RecordingConnection:
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("ws://fake", reconnect=False)
+    try:
+        client.connect()
+        client.close()
+        assert fake.events.index("close") > max(
+            index for index, event in enumerate(fake.events) if event == "send"
+        )
+        byes = [
+            message
+            for message in fake.sent
+            if isinstance(message, str) and json.loads(message).get("type") == "bye"
+        ]
+        assert len(byes) == 1
+        assert json.loads(byes[0]) == {
+            "v": "0.1",
+            "type": "bye",
+            "session_id": client.session_id,
+        }
+        assert fake._closed.is_set()
+        events_before_second_close = len(fake.events)
+        client.close()
+        client.close()
+        assert len(fake.events) == events_before_second_close
+        assert not client.connected
+    finally:
+        client.close()
+
+
+def test_close_is_safe_when_never_connected() -> None:
+    client = Client("ws://127.0.0.1:1", reconnect=False)
+    client.close()
+    client.close()
+    assert not client.connected
+
+
+def test_close_still_closes_when_bye_send_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets.sync.client as ws_client
+
+    class FailingByeConnection(FakeConnection):
+        def send(self, message: str | bytes | list[str]) -> None:
+            if isinstance(message, str) and json.loads(message).get("type") == "bye":
+                raise ConnectionError("send failed")
+            super().send(message)
+
+    fake = FailingByeConnection([hello_ack_text()])
+
+    def fake_connect(url: str, **kwargs: object) -> FailingByeConnection:
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("ws://fake", reconnect=False)
+    try:
+        client.connect()
+        client.close()
+        assert fake._closed.is_set()
+        assert not client.connected
+    finally:
+        client.close()
+
+
+def test_close_bounds_bye_send_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import websockets.sync.client as ws_client
+
+    release = threading.Event()
+
+    class BlockingByeConnection(FakeConnection):
+        def send(self, message: str | bytes | list[str]) -> None:
+            if isinstance(message, str) and json.loads(message).get("type") == "bye":
+                release.wait(timeout=5.0)
+                return
+            super().send(message)
+
+    fake = BlockingByeConnection([hello_ack_text()])
+
+    def fake_connect(url: str, **kwargs: object) -> BlockingByeConnection:
+        return fake
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = Client("ws://fake", reconnect=False)
+    try:
+        client.connect()
+        started = time.monotonic()
+        client.close()
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0
+        assert fake._closed.is_set()
+        assert not client.connected
+    finally:
+        release.set()
+        client.close()
 
 
 def test_infer_helper() -> None:
