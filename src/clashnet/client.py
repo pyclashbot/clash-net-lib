@@ -20,6 +20,10 @@ The client is synchronous and built for a game loop:
   bounded drop-oldest queue absorbs concurrent callers while one send is in flight;
   the queue holds at most two frames and is drained by whichever caller owns the
   send, so a single caller blocks only for its own ``send()``.
+- ``binary_frames=True`` sends frames as the additive binary format
+  (``uint32 BE header length | UTF-8 JSON header | raw image bytes``) and pairs with
+  ``compression=None`` (no permessage-deflate). JSON text frames remain the default
+  and keep the deflate default.
 - ``wait_for_message()`` / ``poll()`` block on the receive condition until a decoded
   message arrives (or the connection closes); ``drain()`` returns queued messages
   (``QueuedServerMessage``, never ``hello_ack``) without blocking.
@@ -41,12 +45,13 @@ import copy
 import itertools
 import json
 import ssl
+import struct
 import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
-from typing import Literal, Protocol, TypedDict, Unpack
+from typing import Literal, Protocol, TypedDict, Unpack, cast
 
 from .decode import (
     SERVER_MESSAGE_TYPES,
@@ -72,6 +77,7 @@ __all__ = [
     "ClientTimeout",
     "InvalidAckError",
     "ServerError",
+    "build_binary_frame",
     "build_frame",
     "build_hello",
     "chunk_text",
@@ -111,7 +117,7 @@ class InvalidAckError(ClientError):
 class _Connection(Protocol):
     """The subset of the ``websockets`` connection API the worker uses."""
 
-    def send(self, message: str | list[str]) -> None: ...
+    def send(self, message: str | bytes | list[str]) -> None: ...
 
     def recv(self, timeout: float | None = None) -> str | bytes: ...
 
@@ -142,6 +148,7 @@ class _ClientOptions(TypedDict, total=False):
     hello_metadata: Mapping[str, object] | None
     model_version: str | None
     compression: str | None
+    binary_frames: bool
     ping_interval: float | None
     ssl_context: ssl.SSLContext | None
 
@@ -164,6 +171,7 @@ class _ClientHelperOptions(TypedDict, total=False):
     hello_metadata: Mapping[str, object] | None
     model_version: str | None
     compression: str | None
+    binary_frames: bool
     ping_interval: float | None
     ssl_context: ssl.SSLContext | None
 
@@ -183,6 +191,43 @@ def build_hello(
     }
 
 
+def _frame_header(
+    *,
+    session_id: str,
+    seq: int,
+    w: int,
+    h: int,
+    image_format: ImageFormat,
+    frame_ts: int | None,
+    fight_id: str | None,
+    want: Sequence[Literal["state", "play"]],
+    consent_training: bool | None,
+) -> dict[str, object]:
+    """Build the frame envelope without ``image.b64`` (shared JSON/binary fields)."""
+    message: dict[str, object] = {
+        "v": PROTOCOL_VERSION,
+        "type": "frame",
+        "session_id": session_id,
+        "seq": int(seq),
+        "image": {"format": image_format, "w": int(w), "h": int(h)},
+        "want": list(want),
+    }
+    if frame_ts is not None:
+        message["frame_ts"] = int(frame_ts)
+    if fight_id is not None:
+        message["fight_id"] = fight_id
+    if consent_training is not None:
+        message["consent"] = {"training": bool(consent_training)}
+    return message
+
+
+def _validate_frame(image: bytes, w: int, h: int) -> None:
+    if not image:
+        raise ValueError("image is empty")
+    if w <= 0 or h <= 0:
+        raise ValueError("image dimensions must be positive")
+
+
 def build_frame(
     *,
     session_id: str,
@@ -197,30 +242,57 @@ def build_frame(
     consent_training: bool | None = None,
 ) -> FrameMessage:
     """Build a valid ``frame`` message. ``image`` is already encoded bytes."""
-    if not image:
-        raise ValueError("image is empty")
-    if w <= 0 or h <= 0:
-        raise ValueError("image dimensions must be positive")
-    message: FrameMessage = {
-        "v": PROTOCOL_VERSION,
-        "type": "frame",
-        "session_id": session_id,
-        "seq": int(seq),
-        "image": {
-            "b64": base64.b64encode(image).decode("ascii"),
-            "format": image_format,
-            "w": int(w),
-            "h": int(h),
-        },
-        "want": list(want),
-    }
-    if frame_ts is not None:
-        message["frame_ts"] = int(frame_ts)
-    if fight_id is not None:
-        message["fight_id"] = fight_id
-    if consent_training is not None:
-        message["consent"] = {"training": bool(consent_training)}
-    return message
+    _validate_frame(image, w, h)
+    header = _frame_header(
+        session_id=session_id,
+        seq=seq,
+        w=w,
+        h=h,
+        image_format=image_format,
+        frame_ts=frame_ts,
+        fight_id=fight_id,
+        want=want,
+        consent_training=consent_training,
+    )
+    image_meta = header["image"]
+    assert isinstance(image_meta, dict)
+    image_meta["b64"] = base64.b64encode(image).decode("ascii")
+    return cast(FrameMessage, header)
+
+
+def build_binary_frame(
+    *,
+    session_id: str,
+    seq: int,
+    image: bytes,
+    w: int,
+    h: int,
+    image_format: ImageFormat = "jpeg",
+    frame_ts: int | None = None,
+    fight_id: str | None = None,
+    want: Sequence[Literal["state", "play"]] = ("state", "play"),
+    consent_training: bool | None = None,
+) -> bytes:
+    """Build an additive binary frame: header length | JSON header | raw image bytes.
+
+    The layout matches the edge ``decodeBinaryFrame``: a uint32 big-endian header
+    length, the UTF-8 JSON envelope without ``image.b64``, then the raw encoded image
+    bytes (for example JPEG).
+    """
+    _validate_frame(image, w, h)
+    header = _frame_header(
+        session_id=session_id,
+        seq=seq,
+        w=w,
+        h=h,
+        image_format=image_format,
+        frame_ts=frame_ts,
+        fight_id=fight_id,
+        want=want,
+        consent_training=consent_training,
+    )
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return struct.pack(">I", len(header_bytes)) + header_bytes + image
 
 
 def chunk_text(text: str, size: int) -> list[str]:
@@ -253,6 +325,7 @@ class Client:
         hello_metadata: Mapping[str, object] | None = None,
         model_version: str | None = None,
         compression: str | None = "deflate",
+        binary_frames: bool = False,
         ping_interval: float | None = 20.0,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
@@ -272,12 +345,16 @@ class Client:
         self.headers = _validate_headers(headers)
         self.hello_metadata: dict[str, object] = dict(hello_metadata or {})
         self.model_version = model_version
-        self.compression = compression
+        self.binary_frames = bool(binary_frames)
+        # Binary raw-image frames pair with no permessage-deflate: deflate costs
+        # client CPU and saves no wire bytes over raw JPEG. JSON frames keep the
+        # deflate default unless the caller overrides ``compression``.
+        self.compression = None if self.binary_frames else compression
         self.ping_interval = ping_interval
 
         self._stop = threading.Event()
         self._cv = threading.Condition()
-        self._tx: deque[ClientMessage] = deque(maxlen=2)
+        self._tx: deque[ClientMessage | bytes] = deque(maxlen=2)
         self._rx: deque[QueuedServerMessage] = deque(maxlen=64)
         self._sending = False
         self._send_lock = threading.Lock()
@@ -450,22 +527,37 @@ class Client:
         if not self.connected:
             raise ClientNotConnected("call connect() before send_frame()")
         consent = self.consent_training if consent_training is None else consent_training
-        message = build_frame(
-            session_id=self.session_id,
-            seq=seq,
-            image=image,
-            w=w,
-            h=h,
-            image_format=image_format,
-            frame_ts=frame_ts,
-            fight_id=fight_id,
-            want=want,
-            consent_training=consent,
-        )
+        payload: ClientMessage | bytes
+        if self.binary_frames:
+            payload = build_binary_frame(
+                session_id=self.session_id,
+                seq=seq,
+                image=image,
+                w=w,
+                h=h,
+                image_format=image_format,
+                frame_ts=frame_ts,
+                fight_id=fight_id,
+                want=want,
+                consent_training=consent,
+            )
+        else:
+            payload = build_frame(
+                session_id=self.session_id,
+                seq=seq,
+                image=image,
+                w=w,
+                h=h,
+                image_format=image_format,
+                frame_ts=frame_ts,
+                fight_id=fight_id,
+                want=want,
+                consent_training=consent,
+            )
         with self._cv:
             if len(self._tx) == self._tx.maxlen:
                 self._tx.popleft()
-            self._tx.append(message)
+            self._tx.append(payload)
             self._cv.notify_all()
         self._flush_tx()
 
@@ -757,7 +849,12 @@ class Client:
                 self._ssl_context = ssl.create_default_context()
             return self._ssl_context
 
-    def _send(self, connection: _Connection, message: ClientMessage) -> None:
+    def _send(self, connection: _Connection, message: ClientMessage | bytes) -> None:
+        if isinstance(message, bytes):
+            # Binary frames are already complete; never fragment or re-encode them.
+            with self._send_lock:
+                connection.send(message)
+            return
         payload = self._prepare(message)
         text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
         chunks = chunk_text(text, self.max_frame_bytes)

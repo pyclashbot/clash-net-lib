@@ -30,3 +30,9 @@ called out separately from Python API changes.
 - `Client.fatal` exposes the `ClientError` that stopped the worker for good (a rejected
   handshake, a lost connection with `reconnect=False`, or an invalid `hello_ack`), or
   `None` while the client is healthy. It is cleared by the next call to `connect()`.
+- Optional additive binary frames (`Client(..., binary_frames=True)` and
+  `build_binary_frame`): `uint32 BE header length | UTF-8 JSON header without image.b64 |
+  raw image bytes`. Enabling binary frames pairs with `compression=None` (no
+  permessage-deflate), since raw JPEG does not benefit from deflate. JSON text frames
+  remain the default and keep the deflate default. The wire format is additive and
+  backward compatible.

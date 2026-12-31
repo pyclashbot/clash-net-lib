@@ -145,6 +145,13 @@ state = infer("wss://example/ws", jpeg_bytes, w=419, h=633)
 
 `hello_metadata` never overwrites `v`, `type`, `session_id`, or `client`.
 `headers` must map `str` keys to `str` values (otherwise `ValueError`).
+
+By default frames are JSON text messages (base64 image, fragmented at `max_frame_bytes`)
+and the client offers `permessage-deflate`. Pass `binary_frames=True` to send the
+additive binary frame format (`uint32 BE header length | UTF-8 JSON header without
+`image.b64` | raw image bytes`); that option pairs with `compression=None` so the
+handshake does not offer deflate. `build_binary_frame()` builds the same bytes for
+tests/tools, and JSON text frames remain the fallback when `binary_frames=False`.
 Malformed inbound messages are dropped and counted by `dropped`; message types this
 client does not know are counted separately by `unknown_types`. Neither ever appears in
 `poll()` / `drain()` / `request()`. `last_drop_reason` reports the latest drop as a static

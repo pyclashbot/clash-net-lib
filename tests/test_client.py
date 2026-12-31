@@ -22,6 +22,7 @@ from clashnet.client import (
     ClientTimeout,
     InvalidAckError,
     ServerError,
+    build_binary_frame,
     build_frame,
     build_hello,
     chunk_text,
@@ -125,12 +126,12 @@ class FakeConnection:
     """Minimal stand-in for ``websockets.sync.client.Connection``."""
 
     def __init__(self, incoming: Sequence[str]) -> None:
-        self.sent: list[str | list[str]] = []
+        self.sent: list[str | bytes | list[str]] = []
         self._incoming: deque[str] = deque(incoming)
         self._closed = threading.Event()
         self._cv = threading.Condition()
 
-    def send(self, message: str | list[str]) -> None:
+    def send(self, message: str | bytes | list[str]) -> None:
         self.sent.append(message)
 
     def recv(self, timeout: float | None = None) -> str | bytes:
@@ -152,6 +153,78 @@ class FakeConnection:
         self._closed.set()
         with self._cv:
             self._cv.notify_all()
+
+
+def decode_binary_frame_mirror(data: bytes) -> dict[str, object]:
+    """Mirror the edge ``decodeBinaryFrame`` expectations for test assertions."""
+    assert len(data) >= 5
+    header_length = int.from_bytes(data[:4], "big")
+    assert header_length >= 2
+    assert 4 + header_length < len(data)
+    header = json.loads(data[4 : 4 + header_length].decode("utf-8"))
+    assert isinstance(header, dict)
+    assert header["type"] == "frame"
+    image_meta = header.get("image")
+    assert isinstance(image_meta, dict)
+    assert "b64" not in image_meta
+    raw = data[4 + header_length :]
+    header["image"] = {
+        **image_meta,
+        "b64": base64.b64encode(raw).decode("ascii"),
+    }
+    return header
+
+
+@contextmanager
+def serve_mixed_script(
+    script: ServerScript = responder,
+) -> Generator[tuple[str, list[dict[str, object]], list[str | None], list[str | None]], None, None]:
+    """Serve JSON text and additive binary frames, recording handshake headers."""
+    received: list[dict[str, object]] = []
+    offers: list[str | None] = []
+    negotiated: list[str | None] = []
+
+    def handler(connection: ServerConnection) -> None:
+        try:
+            for raw in connection:
+                if isinstance(raw, bytes):
+                    payload = decode_binary_frame_mirror(raw)
+                else:
+                    payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    continue
+                received.append(payload)
+                for response in script(payload):
+                    connection.send(response if isinstance(response, str) else json.dumps(response))
+        except Exception:
+            pass
+
+    def process_request(connection: ServerConnection, request: object) -> None:
+        del connection
+        headers = getattr(request, "headers", {})
+        offers.append(headers.get("Sec-WebSocket-Extensions"))
+
+    def process_response(connection: ServerConnection, request: object, response: object) -> None:
+        del connection, request
+        headers = getattr(response, "headers", {})
+        negotiated.append(headers.get("Sec-WebSocket-Extensions"))
+
+    server = serve(
+        handler,
+        host="127.0.0.1",
+        port=0,
+        compression="deflate",
+        process_request=process_request,
+        process_response=process_response,
+    )
+    port = server.socket.getsockname()[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"ws://127.0.0.1:{port}", received, offers, negotiated
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
 
 
 @contextmanager
@@ -268,6 +341,56 @@ def test_build_frame_rejects_empty_image() -> None:
         build_frame(session_id="s", seq=1, image=b"", w=1, h=1)
 
 
+def test_build_binary_frame_matches_edge_layout() -> None:
+    raw = b"\xff\xd8raw-jpeg\xff\xd9"
+    encoded = build_binary_frame(
+        session_id="session",
+        seq=7,
+        image=raw,
+        w=419,
+        h=633,
+        frame_ts=1234,
+        fight_id="fight-1",
+        want=("play",),
+        consent_training=True,
+    )
+    header_length = int.from_bytes(encoded[:4], "big")
+    assert 4 + header_length < len(encoded)
+    header = json.loads(encoded[4 : 4 + header_length].decode("utf-8"))
+    assert header == {
+        "v": "0.1",
+        "type": "frame",
+        "session_id": "session",
+        "seq": 7,
+        "image": {"format": "jpeg", "w": 419, "h": 633},
+        "want": ["play"],
+        "frame_ts": 1234,
+        "fight_id": "fight-1",
+        "consent": {"training": True},
+    }
+    assert encoded[4 + header_length :] == raw
+    assert decode_binary_frame_mirror(encoded) == build_frame(
+        session_id="session",
+        seq=7,
+        image=raw,
+        w=419,
+        h=633,
+        frame_ts=1234,
+        fight_id="fight-1",
+        want=("play",),
+        consent_training=True,
+    )
+
+
+def test_build_binary_frame_rejects_empty_image_and_bad_dimensions() -> None:
+    with pytest.raises(ValueError):
+        build_binary_frame(session_id="s", seq=1, image=b"", w=1, h=1)
+    with pytest.raises(ValueError):
+        build_binary_frame(session_id="s", seq=1, image=b"jpeg", w=0, h=1)
+    with pytest.raises(ValueError):
+        build_binary_frame(session_id="s", seq=1, image=b"jpeg", w=1, h=-1)
+
+
 def test_chunk_text() -> None:
     assert [len(part) for part in chunk_text("a" * 70_000, 30_000)] == [
         30_000,
@@ -293,6 +416,46 @@ def test_client_handshake() -> None:
         assert client.unknown_types == 0
         assert client.drain() == []
         assert client.poll() is None
+
+
+def test_client_binary_frame_loopback_roundtrip_without_deflate() -> None:
+    raw = b"\xff\xd8raw-jpeg\xff\xd9"
+    with serve_mixed_script() as (url, received, offers, negotiated):
+        with Client(url, binary_frames=True, consent_training=True) as client:
+            message = client.decide(raw, w=419, h=633)
+            assert message["type"] == "play"
+            play = message["play"]
+            assert play is not None
+            assert play["type"] == "deploy"
+        frame = [item for item in received if item["type"] == "frame"][-1]
+        image = frame["image"]
+        assert isinstance(image, dict)
+        assert image["b64"] == base64.b64encode(raw).decode("ascii")
+        assert image["format"] == "jpeg"
+        assert image["w"] == 419
+        assert image["h"] == 633
+        assert frame["want"] == ["play"]
+        assert frame["consent"] == {"training": True}
+        assert offers == [None]
+        assert negotiated == [None]
+
+
+def test_client_json_frames_remain_default_and_negotiate_deflate() -> None:
+    raw = b"\xff\xd8raw-jpeg\xff\xd9"
+    with serve_mixed_script() as (url, received, offers, negotiated):
+        with Client(url) as client:
+            assert client.binary_frames is False
+            assert client.compression == "deflate"
+            message = client.decide(raw, w=419, h=633)
+            assert message["type"] == "play"
+        frame = [item for item in received if item["type"] == "frame"][-1]
+        image = frame["image"]
+        assert isinstance(image, dict)
+        assert image["b64"] == base64.b64encode(raw).decode("ascii")
+        assert offers and offers[0] is not None
+        assert "permessage-deflate" in offers[0]
+        assert negotiated and negotiated[0] is not None
+        assert "permessage-deflate" in negotiated[0]
 
 
 def test_capabilities_property_returns_a_copy() -> None:
@@ -640,6 +803,28 @@ def test_open_passes_transport_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         tuned.close()
 
+    binary = Client("ws://fake", connect_timeout=7.0, binary_frames=True)
+    try:
+        assert binary.compression is None
+        binary._open()
+        assert captured[3]["compression"] is None
+        assert captured[3]["ping_interval"] == 20.0
+    finally:
+        binary.close()
+
+    binary_headers = Client(
+        "ws://fake",
+        connect_timeout=7.0,
+        headers={"X-Token": "secret"},
+        binary_frames=True,
+    )
+    try:
+        binary_headers._open()
+        assert captured[4]["compression"] is None
+        assert captured[4]["additional_headers"] == {"X-Token": "secret"}
+    finally:
+        binary_headers.close()
+
 
 def test_send_frame_before_connect() -> None:
     client = Client("ws://127.0.0.1:1")
@@ -955,7 +1140,7 @@ def test_bounded_queue_drops_oldest_under_concurrent_send(monkeypatch: pytest.Mo
             self.release_frame_send = threading.Event()
             self.frame_seqs: list[int] = []
 
-        def send(self, message: str | list[str]) -> None:
+        def send(self, message: str | bytes | list[str]) -> None:
             if isinstance(message, str):
                 payload = json.loads(message)
                 if payload.get("type") == "frame":
