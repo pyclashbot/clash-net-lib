@@ -80,7 +80,10 @@ reference binding (`clashnet.client`); the core stays transport-free.
 - `seq` is monotonic per session. A gap means dropped frames, not a reset.
 - `frame_ts` is the client clock in Unix milliseconds.
 - `image.b64` is for JSON bindings. Binary bindings carry the image out of band and MAY
-  omit `b64`; `format`, `w`, and `h` are still declared.
+  omit `b64`; `format`, `w`, and `h` are still declared. The additive binary frame is
+  `uint32` big-endian header length, the UTF-8 JSON frame header (the envelope without
+  `image.b64`), then the raw encoded image bytes. JSON text frames remain valid and are
+  the fallback.
 - `consent.training` is optional in the shape. See §5.
 
 ### 4.2 Server messages
